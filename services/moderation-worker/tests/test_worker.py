@@ -1,21 +1,14 @@
 """Unit tests for batch handling. The models, the database and RabbitMQ are fakes."""
 import json
-import sys
-from types import ModuleType
 from unittest.mock import MagicMock
 
 import pytest
 
-# worker.py loads its models on import: replace the modules that need PyTorch.
-for name, attribute in {
-    "nlp.inference_multitask": "MultiTaskModerationInference",
-    "image.inference_image": "ImageModerationInference",
-}.items():
-    module = ModuleType(name)
-    setattr(module, attribute, MagicMock())
-    sys.modules[name] = module
-
-import worker
+# worker.py loads its models on import: replace the classes until that is done.
+with pytest.MonkeyPatch.context() as patch:
+    patch.setattr("nlp.inference_multitask.MultiTaskModerationInference", MagicMock())
+    patch.setattr("image.inference_image.ImageModerationInference", MagicMock())
+    import worker
 
 
 class FakeMessage:
@@ -91,13 +84,13 @@ async def test_audio_jobs_are_completed_as_review(world):
     assert decisions(world["saved"]) == decisions(world["events"]) == {"audio": "review", "a": "allowed"}
 
 
-async def test_images_are_decoded_and_errors_go_to_review(world, monkeypatch):
+async def test_images_are_passed_on_unopened_and_errors_go_to_review(world, monkeypatch):
     received = []
 
     def predict(source):
-        received.append(source if isinstance(source, str) else source.read())
+        received.append(source)
         if source == "https://example.com/broken.png":
-            raise OSError("cannot identify image")
+            raise OSError("no route to 172.25.0.5")
         return {"action": "allowed", "confidence": 0.99, "reasoning": "safe"}
 
     monkeypatch.setattr(worker, "image_inference_model", MagicMock(predict=predict))
@@ -105,8 +98,9 @@ async def test_images_are_decoded_and_errors_go_to_review(world, monkeypatch):
         job("inline", "data:image/png;base64,aGVsbG8=", type="image"),
         job("broken", "https://example.com/broken.png", type="image"),
     ])
-    assert received == [b"hello", "https://example.com/broken.png"]
+    assert received == ["data:image/png;base64,aGVsbG8=", "https://example.com/broken.png"]
     assert decisions(world["saved"]) == {"inline": "allowed", "broken": "review"}
+    assert world["events"][1]["reasoning"] == worker.IMAGE_ERROR_REASONING
 
 
 async def test_images_go_to_review_without_an_image_model(world, monkeypatch):
@@ -118,6 +112,7 @@ async def test_images_go_to_review_without_an_image_model(world, monkeypatch):
 async def test_one_text_that_crashes_the_model_does_not_block_the_batch(world):
     await worker.process_batch([job("a", "bad words"), job("p", "poison"), job("b")])
     assert decisions(world["saved"]) == {"a": "reject", "p": "review", "b": "allowed"}
+    assert world["events"][1]["reasoning"] == worker.TEXT_ERROR_REASONING
 
 
 async def test_a_database_failure_requeues_without_announcing(world, monkeypatch):

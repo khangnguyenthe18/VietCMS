@@ -84,8 +84,7 @@ LEETSPEAK_TO_LETTER = {
     '!': 'i',
     '$': 's',
     '+': 't',
-    '(': 'c',
-    ')': 'c',
+    # No brackets here: the smiley ":))" would become the swear word "cc"
     '[': 'c',
     ']': 'c',
     '|': 'i',

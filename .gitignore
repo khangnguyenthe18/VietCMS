@@ -77,3 +77,9 @@ htmlcov/
 
 services/moderation-worker/models/custom_phobert/
 services/moderation-worker/models/hub/
+
+# Datasets (research use, never commit) and trained checkpoints
+services/moderation-worker/models/*/
+services/moderation-worker/datasets/
+services/moderation-worker/checkpoints/
+services/moderation-worker/training.log

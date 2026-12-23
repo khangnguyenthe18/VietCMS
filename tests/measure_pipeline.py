@@ -1,7 +1,8 @@
 """Measures the whole pipeline: submit -> worker -> database -> signed webhook.
 
 Submits a burst of jobs, receives their webhooks on a local server and reports how fast the
-backlog is worked off. The dispatcher must be able to reach --webhook-host.
+backlog is worked off. The dispatcher must be able to reach --webhook-host, and refuses internal
+addresses: start it with WEBHOOK_ALLOWED_PRIVATE_ORIGINS=http://127.0.0.1:9000.
 
     python tests/measure_pipeline.py --base-url http://localhost --jobs 1000
 """

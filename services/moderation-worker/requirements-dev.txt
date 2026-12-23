@@ -1,4 +1,14 @@
-# Enough for the unit tests, which replace the models with fakes (no PyTorch needed)
+# For the unit tests, on the CPU. They build a tiny PhoBERT, so no model is downloaded.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.1.1+cpu ; sys_platform != "darwin"
+torch==2.1.1 ; sys_platform == "darwin"
+transformers==4.35.2
+underthesea==6.7.0
+numpy==1.26.4
+pandas==2.3.3
+scikit-learn==1.9.1
+Pillow==10.0.1
+requests==2.31.0
 sqlalchemy==2.0.23
 psycopg2-binary==2.9.9
 aio-pika==9.3.1

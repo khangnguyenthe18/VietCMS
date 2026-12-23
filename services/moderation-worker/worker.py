@@ -1,6 +1,4 @@
 import asyncio
-import base64
-import io
 import aio_pika
 import json
 import logging
@@ -13,11 +11,12 @@ import time
 from config import config
 from results import (
     AUDIO_RESULT,
+    TEXT_ERROR_REASONING,
     build_completion_event,
     build_db_update,
-    error_result,
     normalize_result,
     parse_job,
+    review_result,
 )
 
 # Import inference modules
@@ -28,7 +27,7 @@ except ImportError:
     from nlp.inference import ModerationInference
     USE_MULTITASK = False
 
-from image.inference_image import ImageModerationInference
+from image.inference_image import IMAGE_ERROR_REASONING, ImageModerationInference
 # Audio moderation disabled
 
 # Setup logging
@@ -102,15 +101,6 @@ async def process_job(message: aio_pika.IncomingMessage):
     await job_queue.put(message)
 
 
-def decode_base64_file(data_string):
-    """Decode base64 string (optionally a data: URL) to bytes"""
-    return base64.b64decode(data_string.split(",", 1)[-1])
-
-
-def is_base64(s):
-    return isinstance(s, str) and (s.startswith('data:') or len(s) > 200 and ' ' not in s)
-
-
 async def predict_texts(texts):
     """Run the text model on a batch. If the batch fails, only the text at fault is affected."""
     try:
@@ -126,22 +116,21 @@ async def predict_texts(texts):
             results += await asyncio.to_thread(text_inference_model.batch_predict, [content], batch_size=1)
         except Exception as e:
             logger.error(f"Text processing error: {e}")
-            results.append(error_result(e))
+            results.append(review_result(TEXT_ERROR_REASONING))
     return results
 
 
 async def predict_image(job):
-    """Run the image model on a base64 image or an image URL"""
+    """Run the image model on a URL or base64 data. It never opens a local path."""
     if not image_inference_model:
-        return {'action': 'review', 'confidence': 0.0, 'reasoning': 'Image model not available'}
+        return review_result('Image model not available')
     
     content = job.get('content') or job['text']
     try:
-        source = io.BytesIO(decode_base64_file(content)) if is_base64(content) else content
-        return await asyncio.to_thread(image_inference_model.predict, source)
+        return await asyncio.to_thread(image_inference_model.predict, content)
     except Exception as e:
         logger.error(f"Image processing error for {job['job_id']}: {e}")
-        return error_result(e)
+        return review_result(IMAGE_ERROR_REASONING)
 
 
 async def run_models(jobs):

@@ -9,6 +9,7 @@
 ## 📋 Table of Contents
 
 - [Overview](#overview)
+- [Model Status](#model-status)
 - [Architecture](#architecture)
 - [Tech Stack](#tech-stack)
 - [Prerequisites](#prerequisites)
@@ -19,7 +20,6 @@
 - [Reliability](#reliability)
 - [Testing](#testing)
 - [Load Test Results](#load-test-results)
-- [Model Status](#model-status)
 - [Services Reference](#services-reference)
 - [Client SDKs](#client-sdks)
 - [Monitoring](#monitoring)
@@ -35,12 +35,52 @@
 **VietCMS** (Vietnamese Content Moderation Service) is a platform that automatically moderates user-generated content in Vietnamese. It provides:
 
 - **Text and image moderation** — Text, and images with NSFW detection and OCR. Audio jobs are accepted but go straight to manual review: speech-to-text is currently disabled in the worker.
-- **NLP pipeline** — A multi-task architecture on [PhoBERT](https://github.com/VinAIResearch/PhoBERT) (Vietnamese BERT) for toxicity, hate speech, harassment, threats, sexual content, spam, and PII. Trained weights are not included, see [Model Status](#model-status).
+- **AI-powered NLP pipeline** — Built on [PhoBERT](https://github.com/VinAIResearch/PhoBERT) (Vietnamese BERT) fine-tuned for toxicity and hate speech. Harassment, threats, sexual content, spam and PII are detected by rules (see [Model Status](#model-status)).
 - **Rule-based + ML ensemble** — Combines deep-learning inference with rule-based checks, toxic word dictionaries, and variant detection for robust moderation.
 - **Async job processing** — RabbitMQ workers with a transactional outbox, so accepted jobs survive a broker outage. Measured throughput: [Load Test Results](#load-test-results).
 - **Webhook notifications** — Signed with HMAC-SHA256, retried with exponential backoff, and kept in a dead-letter queue when all attempts fail.
 - **Admin dashboard** — A modern web UI for managing clients, reviewing moderation results, and monitoring system health.
 - **Client SDKs** — Ready-to-use SDKs for Node.js and Python.
+
+---
+
+## Model Status
+
+<!-- MODEL_STATUS_START -->
+PhoBERT base v2 was fine-tuned on ViHSD for two labels. The checkpoint is **not included in this repository**. Without `task_heads.pt` in `MODEL_PATH` the worker logs a warning and only the rules detect violations.
+
+| Label | Decided by | Reason |
+| --- | --- | --- |
+| `toxicity`, `hate` | Model (rules if no checkpoint is loaded) | Annotated in ViHSD (classes OFFENSIVE and HATE) |
+| `harassment`, `threat`, `sexual`, `spam`, `pii` | Rules | No public Vietnamese dataset with a matching annotation was found |
+
+**Results on the ViHSD test split** (6,680 comments, classes CLEAN, OFFENSIVE and HATE):
+
+| System | Macro F1 (95% interval) | CLEAN comments not allowed |
+| --- | --- | --- |
+| Rules before the substring fix (commit `0db22e8`) | 0.415 (0.400 to 0.430) | 25.1% |
+| Rules now | 0.477 (0.458 to 0.494) | 6.7% |
+| Any rule hit first, then the model | 0.579 (0.562 to 0.597) | 10.9% |
+| Model only | 0.636 (0.617 to 0.653) | 5.8% |
+| **Worker: model for its labels, rules for the others** | **0.628 (0.610 to 0.646)** | **8.4%** |
+
+"Not allowed" means rejected or sent to review. It includes phone numbers and spam, which ViHSD marks as CLEAN.
+
+| Model only | Precision | Recall | F1 | Comments |
+| --- | --- | --- | --- | --- |
+| CLEAN | 0.935 | 0.942 | 0.939 | 5,548 |
+| OFFENSIVE | 0.344 | 0.430 | 0.382 | 444 |
+| HATE | 0.671 | 0.522 | 0.587 | 688 |
+
+Confusion matrices for every system are in `services/moderation-worker/training/reports/`.
+
+- **Dataset:** [ViHSD](https://huggingface.co/datasets/uitnlp/vihsd), 33,400 social media comments, official train/dev/test split. Research use only.
+- **Duplicates:** 1,558 training comments that also appear in dev or test and 1,441 repeated ones were removed, which leaves 21,049. The test split is unchanged.
+- **Test protocol:** the preprocessing and the thresholds were chosen on dev, then the test split was scored. The order of rules and model was changed afterwards, for a reason that dev shows too (macro F1 0.619 to 0.673), and the worker row was scored after that change. All results come from one training run (seed 42), so differences of about 0.01 are not meaningful.
+- **Weak spots:** OFFENSIVE is often confused with both other classes. On dev the model misses comments without diacritics, abbreviations such as "vc" or "đ", and indirect insults. 32% of the violations in the test split are predicted as CLEAN.
+- **Meaning of `hate`:** ViHSD uses HATE for abuse aimed at a person or a group, which is wider than hate against protected groups.
+- **Licence:** PhoBERT base v2 is AGPL-3.0. Check it and the ViHSD terms before you publish or sell a trained checkpoint.
+<!-- MODEL_STATUS_END -->
 
 ---
 
@@ -154,6 +194,8 @@ powershell -ExecutionPolicy Bypass -File ./scripts/setup-demo-client.ps1
 bash ./scripts/setup-demo-client.sh
 ```
 
+The demo website receives webhooks inside the Docker network, which the dispatcher refuses by default. Set `WEBHOOK_ALLOWED_PRIVATE_ORIGINS=http://demo-website:5000` in `.env`, then run `docker-compose up -d webhook-dispatcher`.
+
 ### 7. Access the Services
 
 | Service              | URL                              |
@@ -186,6 +228,7 @@ Copy `env-example.txt` to `.env` in the project root. Key variables:
 | `MODEL_PATH`            | Path to PhoBERT model inside the container   | `/app/models/phobert-onnx`   |
 | `MODEL_DEVICE`          | Inference device (`cpu` or `cuda`)           | `cpu`                        |
 | `CONFIDENCE_THRESHOLD`  | Min confidence to flag content (0.0–1.0)     | `0.7`                        |
+| `WEBHOOK_ALLOWED_PRIVATE_ORIGINS` | Internal origins that webhooks may reach, such as `http://demo-website:5000` | *(empty: public addresses only)* |
 | `VITE_API_BASE_URL`     | API base URL for Admin UI                    | `http://localhost/api/v1`    |
 | `LOG_LEVEL`             | Logging level                                | `INFO`                       |
 
@@ -244,39 +287,33 @@ Vietnamese moderation datasets can be downloaded using the included script:
 
 ```bash
 cd services/moderation-worker
-python data/download_datasets.py --data-dir ./datasets --dataset all
+python data/download_datasets.py --data-dir ./datasets --dataset vihsd
 ```
 
-Available datasets:
+| Dataset | Used for | Access and terms |
+| --- | --- | --- |
+| **ViHSD** | Training, dev and test | https://huggingface.co/datasets/uitnlp/vihsd. Log in to Hugging Face and accept the terms. Research use only |
+| **ViHOS** | Not used: its comments come from ViHSD | https://github.com/phusroyal/ViHOS. MIT |
+| **UIT-ViCTSD** | Checking the rules for false positives | https://github.com/tarudesu/ViCTSD. Research use only |
 
-| Dataset        | Description                               | Source                                              |
-| -------------- | -------------------------------------     | --------------------------------------------------- |
-| **ViHSD**      | Vietnamese Hate Speech Detection          | https://github.com/ongocthanhvan/ViHSD              |
-| **ViHOS**      | Vietnamese Hate & Offensive Spans         | https://github.com/tarudesu/ViHOS                   |
-| **UIT-ViCTSD** | Vietnamese Constructive/Toxic Speech      | Contact `nlp@uit.edu.vn`                            |
-| **UIT-VSMEC**  | Vietnamese Constructive/Multi-emotion     | Contact `nlp@uit.edu.vn`                            |
-| **UIT-VSFC**   | Vietnamese Constructive/Customer Feedback | Contact `nlp@uit.edu.vn`                            |
+### Training the Model
 
+**On a free GPU (recommended):** open `services/moderation-worker/training/train_colab.ipynb` in Colab or Kaggle and run the cells.
 
-### Training a Custom Model
-
-After downloading datasets, you can train your own model:
+**On your own machine:**
 
 ```bash
 cd services/moderation-worker
+hf auth login
+python data/download_datasets.py --dataset vihsd
 
-# Quick training with recommended settings
-bash quick_train.sh
-
-# Or custom training
-python training/train_full.py \
-    --data-dir ./datasets \
-    --output-dir ./checkpoints \
-    --batch-size 16 \
-    --epochs 10 \
-    --learning-rate 2e-5 \
-    --use-focal-loss
+python training/train_full.py --data-dir ./datasets --output-dir ./checkpoints
+python training/evaluate.py --model-path ./checkpoints/best_model --split test
 ```
+
+`evaluate.py` compares the rules, the model and two ways to combine them, and writes the report to `training/reports/`.
+
+**Use the checkpoint in the worker:** copy `checkpoints/best_model` to `services/moderation-worker/models/vietcms-phobert-vihsd` and set `MODEL_PATH=/app/models/vietcms-phobert-vihsd`. The checkpoint carries its own labels, thresholds and preprocessing, so `CONFIDENCE_THRESHOLD` applies only to checkpoints without thresholds.
 
 ---
 
@@ -330,7 +367,7 @@ docker-compose up -d --scale moderation-worker=4
 
 | What fails | What happens |
 | ---------- | ------------ |
-| RabbitMQ is down while a job is submitted | The job and its message are saved in one PostgreSQL transaction (`outbox_events`) and the API still answers `202`. A relay in the API publishes the message once the broker is back. |
+| RabbitMQ is down while a job is submitted | The job and its message are saved in one PostgreSQL transaction (`outbox_events`) and the API still answers `202`, after waiting up to 5 s for the broker. A relay in the API publishes the message once the broker is back. |
 | The worker crashes, or cannot store or announce a result | The message is acknowledged only after the result is stored and its event is published, so the job runs again. |
 | One text or image crashes a model | That job goes to `review`; the rest of the batch is not affected. |
 | The client's webhook endpoint is down | The webhook waits in a RabbitMQ retry queue (5 s, then 10 s). Waiting retries survive a restart of the dispatcher. After the last attempt the message moves to `webhook_dead`. |
@@ -345,8 +382,8 @@ Delivery is **at least once**: after a crash or a timeout a job can run twice an
 | Suite | Covers | Needs |
 | ----- | ------ | ----- |
 | `services/moderation-api/tests` | API keys, HMAC signatures, rate limits, submit and status, admin login, outbox | nothing |
-| `services/webhook-dispatcher/tests` | Retry decisions, dead-lettering, malformed messages | nothing |
-| `services/moderation-worker/tests` | Batch handling and failures, with fake models | nothing |
+| `services/webhook-dispatcher/tests` | Retry decisions, dead-lettering, malformed messages, refusing internal addresses | nothing |
+| `services/moderation-worker/tests` | Batch handling and failures, image downloads, rules, data preparation, training and evaluation with a tiny model | PyTorch |
 | `client-sdk/python/tests` | Signing, error handling | nothing |
 | `tests/integration` | Migrations, outbox with two API processes, shared rate limit, webhook retries and crash recovery | Docker |
 | `tests/test_e2e.py` | Register, submit and read a result on a running stack, with the real worker | full stack |
@@ -379,14 +416,15 @@ Measured on 23 December 2026 on one laptop (AMD Ryzen 7 5700U, 8 cores / 16 thre
 
 After the two maximum runs, the number of jobs in PostgreSQL matched the number of messages in RabbitMQ.
 
-**Whole pipeline** — submit, PhoBERT inference, database and signed webhook, with 2 worker processes of 2 threads each on the CPU:
+**Whole pipeline** — submit, PhoBERT inference with the trained model, rules, database and signed webhook, with 2 worker processes of 2 threads each on the CPU:
 
 | Run | Webhooks received | Throughput |
 | --- | ----------------- | ---------- |
-| 1,000 short comments, 3 runs | 1,000 of 1,000 each time | **1,071 / 1,479 / 1,475 jobs per minute** |
-| 400 comments, one worker killed after 8 s | 400 of 400 | 1,026 jobs per minute |
+| 1,000 short comments, `WORKER_CONCURRENCY=20`, 2 runs | 1,000 of 1,000 each time | 883 / 824 jobs per minute |
+| 1,000 short comments, `WORKER_CONCURRENCY=50` as in `docker-compose.yml`, 3 runs | 1,000 of 1,000 each time | **962 / 840 / 955 jobs per minute** |
+| 400 comments, one of the 2 workers killed after 8 s | 400 of 400 | 508 jobs per minute |
 
-The worker is the bottleneck, not the API. The workers ran directly on the host with untrained task heads (see [Model Status](#model-status)); trained heads have the same size and need the same computation. Images were not measured.
+The worker is the bottleneck, not the API. The workers ran directly on the host. Images were not measured.
 
 To repeat the API test:
 
@@ -397,17 +435,7 @@ REQUESTS_PER_SECOND_PER_USER=8 locust -f tests/locustfile.py --headless \
     -H http://127.0.0.1:58000 -u 40 -r 4 -t 70s --reset-stats --only-summary
 ```
 
-`python tests/measure_pipeline.py --jobs 1000` measures the whole pipeline once a worker and a dispatcher are running.
-
----
-
-## Model Status
-
-The text model is a multi-task PhoBERT: seven labels, a severity score and optional span detection. It loads its trained heads from `task_heads.pt` in `MODEL_PATH`, which `training/train_full.py` creates. **That file is not part of this repository.** Without it the worker starts with untrained heads: in our check every label probability stayed near 0.5, below the 0.7 threshold, so the model flagged nothing and only the rules (word lists, variant detection, PII patterns) found violations.
-
-`training/train_quick.py` is a demo. It trains a 3-class classifier on 46 sentences, and the worker does not use its classification layer.
-
-There are no accuracy figures yet, because no trained model has been evaluated on a held-out test set.
+`python tests/measure_pipeline.py --jobs 1000` measures the whole pipeline once a worker and a dispatcher are running. The dispatcher must allow the script's local receiver: `WEBHOOK_ALLOWED_PRIVATE_ORIGINS=http://127.0.0.1:9000`.
 
 ---
 
@@ -429,6 +457,7 @@ There are no accuracy figures yet, because no trained model has been evaluated o
 ### Webhook Dispatcher (`services/webhook-dispatcher`)
 - **Purpose:** Delivers moderation results to client webhook URLs
 - **Features:** HMAC signatures, retries with exponential backoff in RabbitMQ, dead-letter queue (`webhook_dead`)
+- **Security:** Sends only to public addresses, checked when it connects. Redirects are not followed, and only the start of the response is read.
 
 ### Admin UI (`services/admin-ui`)
 - **Framework:** Vite + React + Tailwind CSS
@@ -576,10 +605,10 @@ VietCMS/
 ## References
 1. Nguyen Dat Quoc, Nguyen Anh Tu, "PhoBERT: Pre-trained language models
 for Vietnamese", Findings of EMNLP 2020.
-2. Nguyen Huy Thang et al., "ViHSD: A Vietnamese Hate Speech Detection
-Dataset", NAACL 2022.
-3. Nguyen Luong Viet et al., "UIT-ViCTSD: A Vietnamese Constructive and Toxic
-Speech Detection Dataset", PACLIC 2021.
+2. Luu, S.T., Nguyen, K.V., Nguyen, N.L.-T. "A Large-Scale Dataset for Hate Speech
+Detection on Vietnamese Social Media Texts", IEA/AIE 2021.
+3. Nguyen, L.T., Nguyen, K.V., Nguyen, N.L.-T. "Constructive and Toxic Speech Detection
+for Open-Domain Social Media Comments in Vietnamese", IEA/AIE 2021.
 4. Devlin, J., et al. "BERT: Pre-training of Deep Bidirectional Transformers for
 Language Understanding." NAACL 2019.
 5. Vaswani, A., et al. "Attention Is All You Need." NeurIPS 2017.

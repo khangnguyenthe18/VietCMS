@@ -368,6 +368,37 @@ def preprocess_for_phobert(
     return text, metadata
 
 
+def preprocess_light(text: str) -> Tuple[str, Dict[str, any]]:
+    """
+    Preprocessing for models trained on social media comments.
+
+    Keeps the words of the author. preprocess_for_phobert also rewrites harmless
+    words ('cho' -> 'dog', 'được' -> 'dược'), which hides them from the model.
+
+    Returns:
+        (preprocessed_text, metadata)
+    """
+    cleaned = normalize_diacritics(text)
+    cleaned = re.sub(r'http\S+|www\.\S+|\S+@\S+\.\S+', ' ', cleaned)
+    cleaned = normalize_repeated_chars(cleaned).lower()
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+
+    if cleaned:
+        try:
+            cleaned = word_tokenize(cleaned, format="text")
+        except Exception as e:
+            logger.warning(f"Word segmentation failed: {e}, using original text")
+
+    return cleaned, {'original_length': len(text), 'final_length': len(cleaned), 'obfuscations': []}
+
+
+# A checkpoint stores the name of the preprocessing it was trained with
+PREPROCESSORS = {
+    'legacy': preprocess_for_phobert,
+    'light': preprocess_light,
+}
+
+
 def extract_pii(text: str) -> Dict[str, List[str]]:
     """
     Extract Personal Identifiable Information (PII)

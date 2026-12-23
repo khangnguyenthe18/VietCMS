@@ -48,7 +48,7 @@ SEVERE_PROFANITY = [
     # NOTE: "c@c" có thể match "các" trong "cung c@p" nên pattern sẽ check word boundary
     
     # Buồi variations
-    'buồi', 'buoi', 'bu0i', 'buời', 'búi', 'bùi',
+    'buồi', 'buoi', 'bu0i', 'buời', 'búi',  # not 'bùi', a common surname
     'bu ồ i', 'bu.ồ.i', 'bu-ồ-i', 'bu_ồ_i',
     
     # Genitalia

@@ -151,6 +151,14 @@ DEFAULT_LABELS = [
 ]
 
 
+# Labels the trained model predicts. Only these two have public annotated data
+# (ViHSD). The other default labels are covered by rules alone.
+MODEL_LABELS = [
+    ModerationLabel.TOXICITY,
+    ModerationLabel.HATE
+]
+
+
 # Extended labels (include all)
 ALL_LABELS = list(ModerationLabel)
 
@@ -223,7 +231,7 @@ def combine_predictions(labels: List[str], severities: List[int]) -> Dict:
 # Dataset source mapping
 DATASET_SOURCES = {
     "UIT-ViCTSD": {
-        "url": "https://github.com/sonlam1102/viet-text-normalize",
+        "url": "https://github.com/tarudesu/ViCTSD",
         "paper": "https://arxiv.org/abs/2103.10069",
         "labels": ["CONSTRUCTIVE", "TOXIC"],
         "size": "~10k comments",
@@ -232,8 +240,8 @@ DATASET_SOURCES = {
         }
     },
     "ViHSD": {
-        "url": "https://github.com/ongocthanhvan/ViHSD",
-        "paper": "https://arxiv.org/abs/2210.15634",
+        "url": "https://huggingface.co/datasets/uitnlp/vihsd",
+        "paper": "https://arxiv.org/abs/2103.11528",
         "labels": ["CLEAN", "OFFENSIVE", "HATE"],
         "size": "~33k comments",
         "mapping": {
@@ -242,8 +250,8 @@ DATASET_SOURCES = {
         }
     },
     "ViHOS": {
-        "url": "https://github.com/tarudesu/ViHOS",
-        "paper": "https://aclanthology.org/2023.findings-emnlp.210/",
+        "url": "https://github.com/phusroyal/ViHOS",
+        "paper": "https://aclanthology.org/2023.eacl-main.47/",
         "labels": ["span-level hate speech"],
         "size": "~11k comments",
         "mapping": {

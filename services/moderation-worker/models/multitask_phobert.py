@@ -11,7 +11,7 @@ Architecture:
 import torch
 import torch.nn as nn
 from transformers import AutoModel, AutoConfig
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, Union
 
 
 class MultiTaskPhoBERT(nn.Module):
@@ -184,7 +184,7 @@ class MultiTaskPhoBERT(nn.Module):
         input_ids: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         token_type_ids: Optional[torch.Tensor] = None,
-        threshold: float = 0.5
+        threshold: Union[float, torch.Tensor] = 0.5
     ) -> Dict[str, torch.Tensor]:
         """
         Inference mode
@@ -193,7 +193,7 @@ class MultiTaskPhoBERT(nn.Module):
             input_ids: [batch_size, seq_len]
             attention_mask: [batch_size, seq_len]
             token_type_ids: [batch_size, seq_len]
-            threshold: Threshold for multi-label classification
+            threshold: One threshold for all labels, or a tensor with one per label
             
         Returns:
             Dict with predictions
@@ -304,8 +304,10 @@ class MultiTaskLoss(nn.Module):
         
         # Multi-label classification loss
         if use_focal_loss:
+            # Focal alpha must stay in (0, 1), the weights are positive/negative ratios
+            alpha = class_weights / (1 + class_weights) if class_weights is not None else None
             self.multi_label_loss = FocalLoss(
-                alpha=class_weights,
+                alpha=alpha,
                 gamma=focal_gamma
             )
         else:

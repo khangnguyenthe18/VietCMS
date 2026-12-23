@@ -2,16 +2,16 @@
 import json
 from typing import Any, Dict
 
-AUDIO_RESULT = {
-    "action": "review",
-    "confidence": 0.0,
-    "reasoning": "Audio moderation is disabled, manual review required",
-}
+# What the client reads when a text fails. The cause goes to the worker log only.
+TEXT_ERROR_REASONING = "Text could not be processed, manual review needed"
 
 
-def error_result(error: Exception) -> Dict[str, Any]:
-    """A job that a model cannot process goes to a human instead of being dropped."""
-    return {"action": "review", "confidence": 0.0, "reasoning": f"Error: {error}"}
+def review_result(reasoning: str) -> Dict[str, Any]:
+    """A job that no model can process goes to a human instead of being dropped."""
+    return {"action": "review", "confidence": 0.0, "reasoning": reasoning}
+
+
+AUDIO_RESULT = review_result("Audio moderation is disabled, manual review required")
 
 
 def parse_job(body: bytes) -> Dict[str, Any]:

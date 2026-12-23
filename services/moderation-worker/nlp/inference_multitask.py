@@ -16,15 +16,16 @@ Last Updated: 2025-12-19
 import torch
 import numpy as np
 from transformers import AutoTokenizer
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, FrozenSet, List, Optional, Tuple
 import logging
 import os
+import re
 import sys
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from models.multitask_phobert import MultiTaskPhoBERT
-from nlp.preprocessing_advanced import preprocess_for_phobert, extract_pii, mask_pii
+from nlp.preprocessing_advanced import PREPROCESSORS, extract_pii, mask_pii
 from nlp.taxonomy import (
     ModerationLabel, 
     SeverityLevel, 
@@ -84,6 +85,31 @@ else:
     logger.warning("3-Layer Pipeline not available, using legacy detection")
 
 
+# Rule labels that a trained model label covers. On the ViHSD dev split the model
+# is better at them than the rules, so the rules step back once it is trained.
+RULE_LABELS_BY_MODEL_LABEL = {
+    'toxicity': {'toxicity', 'profanity', 'insult', 'obfuscation', 'obfuscation_bypass'},
+    'hate': {'hate', 'racism', 'sexism', 'xenophobia', 'lgbtq_discrimination', 'religion_discrimination'},
+}
+
+
+def only_has_labels(result: Dict[str, Any], labels: FrozenSet[str]) -> bool:
+    """True if the rule hit has labels and all of them are in the given set"""
+    return bool(result['labels']) and labels.issuperset(result['labels'])
+
+
+def find_words(text_lower: str, words: List[str]) -> List[str]:
+    """
+    Words of the list that stand alone in the text.
+
+    A plain substring test finds "69" in "169k" and "deo" in "video".
+    """
+    return [
+        word for word in words
+        if word in text_lower and re.search(rf'(?<!\w){re.escape(word)}(?!\w)', text_lower)
+    ]
+
+
 class MultiTaskModerationInference:
     """
     Enhanced inference engine with multi-label and severity prediction
@@ -105,8 +131,14 @@ class MultiTaskModerationInference:
         self.use_context_analyzer = use_context_analyzer and HAS_CONTEXT_ANALYZER
         self.use_variant_detector = use_variant_detector and HAS_VARIANT_DETECTOR
         
+        # Defaults for a checkpoint that does not describe itself
         self.label_names = [label.value for label in DEFAULT_LABELS]
         self.num_labels = len(self.label_names)
+        self.thresholds = confidence_threshold
+        self.label_severity = {}
+        self.preprocess = PREPROCESSORS['legacy']
+        self.max_length = 256
+        self.labels_left_to_model = frozenset()  # The rules decide alone until a trained checkpoint is loaded
         
         # Load model and tokenizer
         self.load_model()
@@ -149,6 +181,27 @@ class MultiTaskModerationInference:
             self.enhanced_rule_checker = None
             self.metrics = None
     
+    def _apply_checkpoint_config(self, config: Dict[str, Any]):
+        """Use the labels, thresholds and preprocessing the checkpoint was trained with"""
+        self.label_names = config.get('label_names', self.label_names)
+        self.num_labels = config['num_labels']
+        if len(self.label_names) != self.num_labels:
+            raise ValueError(
+                f"Checkpoint has {self.num_labels} labels but {len(self.label_names)} label names"
+            )
+        if config.get('thresholds'):
+            self.thresholds = torch.tensor(config['thresholds'], device=self.device)
+            logger.info(f"Using thresholds from the checkpoint: {config['thresholds']}")
+        self.label_severity = config.get('label_severity', {})
+        self.preprocess = PREPROCESSORS[config.get('preprocessing', 'legacy')]
+        self.max_length = config.get('max_length', self.max_length)
+
+    def _resolve_severity(self, labels: List[str], head_severity: int) -> int:
+        """Severity fixed per label if the checkpoint defines it, else the severity head"""
+        if not self.label_severity:
+            return int(head_severity)
+        return max(self.label_severity[label] for label in labels)
+
     def load_model(self):
         """Load trained multi-task model"""
         try:
@@ -161,8 +214,9 @@ class MultiTaskModerationInference:
             task_heads_path = os.path.join(self.model_path, 'task_heads.pt')
             
             if os.path.exists(task_heads_path):
-                checkpoint = torch.load(task_heads_path, map_location=self.device)
+                checkpoint = torch.load(task_heads_path, map_location=self.device, weights_only=True)
                 config = checkpoint['config']
+                self._apply_checkpoint_config(config)
                 
                 # Initialize model
                 self.model = MultiTaskPhoBERT(
@@ -184,10 +238,16 @@ class MultiTaskModerationInference:
                         checkpoint['span_detector']
                     )
                 
+                self.labels_left_to_model = frozenset().union(
+                    *(RULE_LABELS_BY_MODEL_LABEL.get(name, set()) for name in self.label_names)
+                )
                 logger.info("Loaded trained multi-task model with task heads")
             else:
                 # Fallback: load base model (untrained task heads)
-                logger.warning("Task heads not found, loading base model")
+                logger.warning(
+                    f"{task_heads_path} not found: the task heads are UNTRAINED, "
+                    "only the rules can detect violations"
+                )
                 self.model = MultiTaskPhoBERT(
                     model_name=self.model_path,
                     num_labels=self.num_labels,
@@ -313,7 +373,7 @@ class MultiTaskModerationInference:
             elif action == 'review':
                 severity = SeverityLevel.MODERATE
             else:
-                severity = SeverityLevel.SAFE
+                severity = SeverityLevel.CLEAN
             
             # Build standard return format
             return {
@@ -334,10 +394,17 @@ class MultiTaskModerationInference:
             logger.error(f"3-Layer Pipeline check error: {e}")
             return None
     
-    def rule_based_check(self, text: str) -> Optional[Dict[str, Any]]:
+    def rule_based_check(
+        self,
+        text: str,
+        left_to_model: FrozenSet[str] = frozenset()
+    ) -> Optional[Dict[str, Any]]:
         """
         ENHANCED Rule-based pre-check with multi-category detection
         NOW with 3-layer pipeline integration (preferred) + legacy fallback
+
+        A hit whose labels are all in left_to_model is skipped, and the checks
+        after it still run, so an insult cannot hide a phone number.
         """
         # Update metrics
         if self.metrics:
@@ -346,7 +413,7 @@ class MultiTaskModerationInference:
         # ===== NEW: 3-LAYER PIPELINE CHECK (PREFERRED) =====
         if self.use_three_layer_pipeline:
             result = self._enhanced_rule_check(text)
-            if result:
+            if result and not only_has_labels(result, left_to_model):
                 # Update metrics based on result
                 if self.metrics:
                     self.metrics['rule_based_catches'] += 1
@@ -370,7 +437,9 @@ class MultiTaskModerationInference:
         # Detect obfuscated variants first
         variant_words, has_obfuscation, normalized_text = self._detect_variants(text)
         
-        if variant_words and has_obfuscation:
+        if left_to_model.issuperset(['toxicity', 'obfuscation']):
+            pass  # The model reads the original text, so do the checks below
+        elif variant_words and has_obfuscation:
             # If obfuscation detected with toxic content, higher severity
             logger.info(f"Obfuscation detected with toxic content: {variant_words}")
             return {
@@ -413,16 +482,12 @@ class MultiTaskModerationInference:
         
         # ===== 2. CHECK HATE SPEECH (HIGHEST PRIORITY) =====
         hate_speech_words = get_hate_speech_words()
-        detected_hate = []
-        
-        for word in hate_speech_words:
-            if word in text_lower:
-                detected_hate.append(word)
+        detected_hate = find_words(text_lower, hate_speech_words)
         
         # NEW: Filter out safe context words
         detected_hate = self._filter_safe_context_words(text, detected_hate)
         
-        if detected_hate:
+        if detected_hate and 'hate' not in left_to_model:
             # Double check with context analyzer for hate speech
             if context_result and context_result.intent.value == 'hate_speech':
                 return {
@@ -459,11 +524,7 @@ class MultiTaskModerationInference:
         
         # ===== 3. CHECK SEXUAL CONTENT =====
         sexual_words = get_sexual_content_words()
-        detected_sexual = []
-        
-        for word in sexual_words:
-            if word in text_lower:
-                detected_sexual.append(word)
+        detected_sexual = find_words(text_lower, sexual_words)
         
         # NEW: Filter out safe context words
         detected_sexual = self._filter_safe_context_words(text, detected_sexual)
@@ -482,57 +543,59 @@ class MultiTaskModerationInference:
         
         # ===== 4. CHECK CRITICAL TOXIC WORDS =====
         critical_words = get_critical_words()
-        detected_critical = []
-        
-        for word in critical_words:
-            if word in text_lower:
-                detected_critical.append(word)
+        detected_critical = find_words(text_lower, critical_words)
         
         # NEW: Filter out safe context words
         detected_critical = self._filter_safe_context_words(text, detected_critical)
         
         if detected_critical:
-            # NEW: Apply context-aware decision
-            if context_result:
-                severity_modifier = context_result.severity_modifier
-                
-                # If it's product feedback with toxic words, reduce severity
-                if context_result.is_legitimate_criticism and severity_modifier < 0.7:
-                    return {
-                        'labels': ['profanity'],
-                        'severities': [SeverityLevel.MILD],
-                        'action': 'review',  # Review instead of reject
-                        'confidence': 0.7,
-                        'reasoning': f' Strong language in feedback: {", ".join(detected_critical[:3])}',
-                        'flagged_words': detected_critical,
-                        'method': 'rule_based_feedback_profanity',
-                        'context_modifier': severity_modifier
-                    }
-                elif context_result.targets_person:
-                    # Targets person = more severe
-                    return {
-                        'labels': ['toxicity', 'harassment'],
-                        'severities': [SeverityLevel.SEVERE],
-                        'action': 'reject',
-                        'confidence': 0.95,
-                        'reasoning': f' Personal attack: {", ".join(detected_critical[:3])}',
-                        'flagged_words': detected_critical,
-                        'method': 'rule_based_personal_attack'
-                    }
-            
-            # Default: Very severe violation
-            return {
-                'labels': ['toxicity'],
-                'severities': [SeverityLevel.SEVERE],
-                'action': 'reject',
-                'confidence': 0.9,
-                'reasoning': f'Severe violation: {", ".join(detected_critical[:3])}',
-                'flagged_words': detected_critical,
-                'method': 'rule_based_toxicity'
-            }
+            result = self._critical_word_result(detected_critical, context_result)
+            if not only_has_labels(result, left_to_model):
+                return result
         
         # No clear rule-based violation
         return None
+
+    def _critical_word_result(self, detected_critical: List[str], context_result) -> Dict[str, Any]:
+        """Decision for critical words, depending on what the comment is about"""
+        # NEW: Apply context-aware decision
+        if context_result:
+            severity_modifier = context_result.severity_modifier
+            
+            # If it's product feedback with toxic words, reduce severity
+            if context_result.is_legitimate_criticism and severity_modifier < 0.7:
+                return {
+                    'labels': ['profanity'],
+                    'severities': [SeverityLevel.MODERATE],
+                    'action': 'review',  # Review instead of reject
+                    'confidence': 0.7,
+                    'reasoning': f' Strong language in feedback: {", ".join(detected_critical[:3])}',
+                    'flagged_words': detected_critical,
+                    'method': 'rule_based_feedback_profanity',
+                    'context_modifier': severity_modifier
+                }
+            elif context_result.targets_person:
+                # Targets person = more severe
+                return {
+                    'labels': ['toxicity', 'harassment'],
+                    'severities': [SeverityLevel.SEVERE],
+                    'action': 'reject',
+                    'confidence': 0.95,
+                    'reasoning': f' Personal attack: {", ".join(detected_critical[:3])}',
+                    'flagged_words': detected_critical,
+                    'method': 'rule_based_personal_attack'
+                }
+        
+        # Default: Very severe violation
+        return {
+            'labels': ['toxicity'],
+            'severities': [SeverityLevel.SEVERE],
+            'action': 'reject',
+            'confidence': 0.9,
+            'reasoning': f'Severe violation: {", ".join(detected_critical[:3])}',
+            'flagged_words': detected_critical,
+            'method': 'rule_based_toxicity'
+        }
     
     def predict(self, text: str, return_spans: bool = False) -> Dict[str, Any]:
         """
@@ -547,12 +610,12 @@ class MultiTaskModerationInference:
         """
         # Step 1: Rule-based pre-check
         if self.use_rule_based_fallback:
-            rule_result = self.rule_based_check(text)
+            rule_result = self.rule_based_check(text, self.labels_left_to_model)
             if rule_result is not None:
                 return rule_result
         
         # Step 2: Preprocess
-        processed_text, metadata = preprocess_for_phobert(text)
+        processed_text, metadata = self.preprocess(text)
         
         # Check if preprocessing detected obfuscations
         if metadata.get('obfuscations'):
@@ -561,7 +624,7 @@ class MultiTaskModerationInference:
         # Step 3: Tokenize
         inputs = self.tokenizer(
             processed_text,
-            max_length=256,
+            max_length=self.max_length,
             padding='max_length',
             truncation=True,
             return_tensors='pt'
@@ -576,7 +639,7 @@ class MultiTaskModerationInference:
             predictions = self.model.predict(
                 input_ids=inputs['input_ids'],
                 attention_mask=inputs['attention_mask'],
-                threshold=self.confidence_threshold
+                threshold=self.thresholds
             )
         
         # Step 5: Parse predictions
@@ -635,6 +698,7 @@ class MultiTaskModerationInference:
                 }
         
         # Map to action based on severity
+        severity_pred = self._resolve_severity(triggered_labels, severity_pred)
         action = severity_to_action(severity_pred)
         
         # Generate reasoning
@@ -753,7 +817,7 @@ class MultiTaskModerationInference:
             
             if self.use_rule_based_fallback:
                 for idx, text in enumerate(batch_texts):
-                    rule_result = self.rule_based_check(text)
+                    rule_result = self.rule_based_check(text, self.labels_left_to_model)
                     if rule_result:
                         batch_results[idx] = rule_result
                     else:
@@ -769,12 +833,12 @@ class MultiTaskModerationInference:
                 continue
                 
             # 2. Preprocess
-            processed_texts = [preprocess_for_phobert(t)[0] for t in texts_to_predict]
+            processed_texts = [self.preprocess(t)[0] for t in texts_to_predict]
             
             # 3. Tokenize batch
             inputs = self.tokenizer(
                 processed_texts,
-                max_length=256,
+                max_length=self.max_length,
                 padding=True,  # Pad to longest in batch
                 truncation=True,
                 return_tensors='pt'
@@ -789,7 +853,7 @@ class MultiTaskModerationInference:
                 predictions = self.model.predict(
                     input_ids=inputs['input_ids'],
                     attention_mask=inputs['attention_mask'],
-                    threshold=self.confidence_threshold
+                    threshold=self.thresholds
                 )
             
             # 5. Parse predictions
@@ -854,6 +918,7 @@ class MultiTaskModerationInference:
                     
                     # If still empty (filtered out), set it
                     if not result:
+                        item_severity = self._resolve_severity(triggered_labels, item_severity)
                         action = severity_to_action(item_severity)
                         reasoning_parts = []
                         for label, prob in zip(triggered_labels, triggered_probs):

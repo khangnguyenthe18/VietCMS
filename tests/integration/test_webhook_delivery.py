@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
 import subprocess
 import sys
 import time
@@ -40,11 +41,15 @@ async def receiver():
 
 
 @pytest.fixture
-def start_dispatcher():
+def start_dispatcher(receiver):
+    """The receiver runs on this machine, which the dispatcher refuses unless its origin is allowed."""
     processes = []
 
-    def _start():
-        process = subprocess.Popen([sys.executable, "dispatcher.py"], cwd=DISPATCHER_DIR, stdout=subprocess.DEVNULL)
+    def _start(allowed_origins=receiver["url"]):
+        process = subprocess.Popen(
+            [sys.executable, "dispatcher.py"], cwd=DISPATCHER_DIR, stdout=subprocess.DEVNULL,
+            env={**os.environ, "WEBHOOK_ALLOWED_PRIVATE_ORIGINS": allowed_origins},
+        )
         processes.append(process)
         return process
 
@@ -128,3 +133,14 @@ async def test_a_webhook_in_flight_during_a_crash_is_sent_again(db, channel, rec
     start_dispatcher()
     await wait_until(lambda: statuses(db) == ["success"])
     assert len(receiver["calls"]) == 2
+
+
+async def test_an_internal_webhook_is_refused_and_kept(db, channel, receiver, add_client, start_dispatcher):
+    await publish_completed_job(channel, add_client(receiver["url"]))
+    start_dispatcher(allowed_origins="")
+    await wait_until(lambda: statuses(db) == ["retrying", "retrying", "failed"])
+
+    assert receiver["calls"] == []
+    dead = await channel.get_queue("webhook_dead")
+    message = await dead.get(timeout=5, no_ack=True)
+    assert json.loads(message.body)["job_id"] == "job-1"

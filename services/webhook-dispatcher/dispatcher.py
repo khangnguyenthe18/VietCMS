@@ -10,9 +10,11 @@ from sqlalchemy.orm import sessionmaker
 from datetime import datetime
 from functools import partial
 import sys
+from yarl import URL
 
 from config import config
 from queues import DEAD_LETTER_QUEUE, DeliveryQueues, read_attempt
+from safe_connector import connector_for
 
 # Setup logging
 logging.basicConfig(
@@ -36,6 +38,8 @@ SessionLocal = sessionmaker(bind=engine)
 recent_webhooks = {}  # {client_id: [timestamp1, timestamp2, ...]}
 MAX_WEBHOOKS_PER_MINUTE = 10  # Only send 10 webhooks per minute per client
 
+MAX_RESPONSE_BYTES = 4000  # Enough for the 1000 characters that are logged
+
 
 class MalformedJob(Exception):
     """The message can never be delivered, so retrying it is pointless"""
@@ -50,6 +54,26 @@ def generate_hmac_signature(secret: str, body: bytes) -> str:
     ).hexdigest()
     
     return f"sha256={signature}"
+
+
+async def read_start(response: aiohttp.ClientResponse) -> str:
+    """Return the start of the response body. The client controls its size, so the rest is not read."""
+    body = b""
+    while len(body) < MAX_RESPONSE_BYTES:
+        chunk = await response.content.read(MAX_RESPONSE_BYTES - len(body))
+        if not chunk:
+            break
+        body += chunk
+    return decode_for_log(body, response.charset)
+
+
+def decode_for_log(body: bytes, charset: str | None) -> str:
+    """Decode any bytes to text that PostgreSQL accepts"""
+    try:
+        text_body = body.decode(charset or "utf-8", errors="replace")
+    except LookupError:  # unknown charset
+        text_body = body.decode("utf-8", errors="replace")
+    return text_body.replace("\x00", "\ufffd")
 
 
 async def send_webhook(
@@ -74,7 +98,8 @@ async def send_webhook(
         headers = {
             'Content-Type': 'application/json',
             'X-Hub-Signature-256': signature,
-            'User-Agent': 'VietCMS-Moderation/1.0'
+            'User-Agent': 'VietCMS-Moderation/1.0',
+            'Accept-Encoding': 'identity'
         }
         
         # Send request
@@ -82,9 +107,13 @@ async def send_webhook(
         
         timeout = aiohttp.ClientTimeout(total=config.WEBHOOK_TIMEOUT)
         
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(webhook_url, data=body, headers=headers) as response:
-                response_body = await response.text()
+        url = URL(webhook_url)
+        connector = connector_for(url, config.WEBHOOK_ALLOWED_PRIVATE_ORIGINS)
+        
+        # No redirects: they could lead to an internal address. No decompression: a small body could become huge
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout, auto_decompress=False) as session:
+            async with session.post(url, data=body, headers=headers, allow_redirects=False) as response:
+                response_body = await read_start(response)
                 status_code = response.status
                 
                 end_time = datetime.utcnow()
