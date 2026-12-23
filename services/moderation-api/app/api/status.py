@@ -4,9 +4,9 @@ import logging
 
 from app.database import get_db
 from app.models import Job
-from app.schemas import JobStatusResponse, APIResponse
+from app.schemas import APIResponse
 from app.middleware.auth import get_current_client
-from app.middleware.rate_limit import limiter
+from app.middleware.rate_limit import limiter, api_rate_limit
 from app.utils.redis_cache import redis_cache
 
 logger = logging.getLogger(__name__)
@@ -15,7 +15,7 @@ router = APIRouter()
 
 
 @router.get("/status/{job_id}", response_model=APIResponse)
-@limiter.limit("10000/minute")  # Higher limit for status checks
+@limiter.limit(api_rate_limit)
 async def get_job_status(
     job_id: str,
     request: Request,

@@ -1,0 +1,2 @@
+-r ../../services/moderation-api/requirements-dev.txt
+-r ../../services/webhook-dispatcher/requirements-dev.txt

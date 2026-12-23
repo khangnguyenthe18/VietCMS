@@ -1,6 +1,8 @@
 ## VietCMS — Vietnamese Content Moderation Service
   An AI-powered, microservice-based content moderation platform built for Vietnamese-language content.
-  Detect toxicity, hate speech, harassment, spam, PII, and more — in text, images, and audio.
+  Detect toxicity, hate speech, harassment, spam, PII, and more — in text and images.
+
+[![CI](https://github.com/khangnguyenthe18/VietCMS/actions/workflows/ci.yml/badge.svg)](https://github.com/khangnguyenthe18/VietCMS/actions/workflows/ci.yml)
 
 ---
 
@@ -15,6 +17,9 @@
 - [Environment Configuration](#environment-configuration)
 - [Downloading Data & Models](#downloading-data--models)
 - [Deployment](#deployment)
+- [Reliability](#reliability)
+- [Testing](#testing)
+- [Load Test Results](#load-test-results)
 - [Services Reference](#services-reference)
 - [Client SDKs](#client-sdks)
 - [Monitoring](#monitoring)
@@ -27,13 +32,13 @@
 
 ## Overview
 
-**VietCMS** (Vietnamese Content Moderation Service) is a production-ready platform that automatically moderates user-generated content in Vietnamese. It provides:
+**VietCMS** (Vietnamese Content Moderation Service) is a platform that automatically moderates user-generated content in Vietnamese. It provides:
 
-- **Multi-modal moderation** — Text, image (NSFW detection + OCR), and audio (speech-to-text) analysis.
+- **Text and image moderation** — Text, and images with NSFW detection and OCR. Audio jobs are accepted but go straight to manual review: speech-to-text is currently disabled in the worker.
 - **AI-powered NLP pipeline** — Built on [PhoBERT](https://github.com/VinAIResearch/PhoBERT) (Vietnamese BERT) fine-tuned for toxicity and hate speech. Harassment, threats, sexual content, spam and PII are detected by rules (see [Model Status](#model-status)).
 - **Rule-based + ML ensemble** — Combines deep-learning inference with rule-based checks, toxic word dictionaries, and variant detection for robust moderation.
-- **Async job processing** — RabbitMQ-based message queue for high-throughput, scalable content processing (1,000+ jobs/minute).
-- **Webhook notifications** — Real-time moderation results delivered to client applications via webhooks with HMAC signature verification.
+- **Async job processing** — RabbitMQ workers with a transactional outbox, so accepted jobs survive a broker outage. Measured throughput: [Load Test Results](#load-test-results).
+- **Webhook notifications** — Signed with HMAC-SHA256, retried with exponential backoff, and kept in a dead-letter queue when all attempts fail.
 - **Admin dashboard** — A modern web UI for managing clients, reviewing moderation results, and monitoring system health.
 - **Client SDKs** — Ready-to-use SDKs for Node.js and Python.
 
@@ -177,7 +182,7 @@ docker-compose exec moderation-api alembic upgrade head
 docker-compose exec postgres psql -U vietcms -d vietcms_moderation -f /scripts/create-admin.sql
 ```
 
-Default admin credentials: `admin@vietcms.com` / `admin123`
+Default admin credentials: `admin@vietcms.com` / `admin123`. Change the password in `scripts/create-admin.sql` before you run it on a server that others can reach. It is replaced by a bcrypt hash at the first login.
 
 ### 6. (Optional) Set Up the Demo Client
 
@@ -214,7 +219,10 @@ Copy `env-example.txt` to `.env` in the project root. Key variables:
 | `RABBITMQ_DEFAULT_USER` | RabbitMQ user                                | `admin`                      |
 | `RABBITMQ_DEFAULT_PASS` | RabbitMQ password                            | `rabbitmq_password_456`      |
 | `API_SECRET_KEY`        | Secret key for API (min 32 chars)            | *(change in production!)*    |
-| `API_RATE_LIMIT`        | Max requests per minute                      | `1000`                       |
+| `JWT_SECRET_KEY`        | Signs admin and client logins (**required**) | *(change in production!)*    |
+| `API_RATE_LIMIT`        | Max requests per minute, per API key         | `10000`                      |
+| `WEBHOOK_MAX_RETRIES`   | Delivery attempts per webhook                | `3`                          |
+| `WEBHOOK_RETRY_BASE_SECONDS` | Delay before the 2nd attempt, then doubled | `5`                       |
 | `WORKER_CONCURRENCY`    | Parallel jobs per worker replica              | `20`                         |
 | `WORKER_REPLICAS`       | Number of worker containers                  | `2`                          |
 | `MODEL_PATH`            | Path to PhoBERT model inside the container   | `/app/models/phobert-onnx`   |
@@ -307,13 +315,6 @@ python training/evaluate.py --model-path ./checkpoints/best_model --split test
 
 **Use the checkpoint in the worker:** copy `checkpoints/best_model` to `services/moderation-worker/models/vietcms-phobert-vihsd` and set `MODEL_PATH=/app/models/vietcms-phobert-vihsd`. The checkpoint carries its own labels, thresholds and preprocessing, so `CONFIDENCE_THRESHOLD` applies only to checkpoints without thresholds.
 
-**Tests:**
-
-```bash
-cd services/moderation-worker
-python -m pytest tests
-```
-
 ---
 
 ## Deployment
@@ -362,6 +363,82 @@ docker-compose up -d --scale moderation-worker=4
 
 ---
 
+## Reliability
+
+| What fails | What happens |
+| ---------- | ------------ |
+| RabbitMQ is down while a job is submitted | The job and its message are saved in one PostgreSQL transaction (`outbox_events`) and the API still answers `202`, after waiting up to 5 s for the broker. A relay in the API publishes the message once the broker is back. |
+| The worker crashes, or cannot store or announce a result | The message is acknowledged only after the result is stored and its event is published, so the job runs again. |
+| One text or image crashes a model | That job goes to `review`; the rest of the batch is not affected. |
+| The client's webhook endpoint is down | The webhook waits in a RabbitMQ retry queue (5 s, then 10 s). Waiting retries survive a restart of the dispatcher. After the last attempt the message moves to `webhook_dead`. |
+| Redis is down | Each API process counts requests in memory until Redis is back. |
+
+Delivery is **at least once**: after a crash or a timeout a job can run twice and a webhook can arrive twice. Clients should ignore a `job_id` that they have already handled.
+
+---
+
+## Testing
+
+| Suite | Covers | Needs |
+| ----- | ------ | ----- |
+| `services/moderation-api/tests` | API keys, HMAC signatures, rate limits, submit and status, admin login, outbox | nothing |
+| `services/webhook-dispatcher/tests` | Retry decisions, dead-lettering, malformed messages, refusing internal addresses | nothing |
+| `services/moderation-worker/tests` | Batch handling and failures, image downloads, rules, data preparation, training and evaluation with a tiny model | PyTorch |
+| `client-sdk/python/tests` | Signing, error handling | nothing |
+| `tests/integration` | Migrations, outbox with two API processes, shared rate limit, webhook retries and crash recovery | Docker |
+| `tests/test_e2e.py` | Register, submit and read a result on a running stack, with the real worker | full stack |
+
+```bash
+pip install -r tests/integration/requirements.txt   # API and dispatcher
+make test-integration
+
+cd services/moderation-worker                       # each service has its own requirements-dev.txt
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+GitHub Actions runs linting and every suite except `test_e2e.py` on each pull request.
+
+---
+
+## Load Test Results
+
+Measured on 23 December 2026 on one laptop (AMD Ryzen 7 5700U, 8 cores / 16 threads, 15 GB RAM, no GPU, Windows 11, Docker Desktop). The load generator, the database and the services all shared this machine, so read the numbers as a baseline, not as a limit.
+
+**Accepting jobs** — `POST /api/v1/submit` with a signed request, 40 clients, API image with 4 Uvicorn processes:
+
+| API CPU limit | Load | Requests | Throughput | p50 | p95 | Failed |
+| ------------- | ---- | -------- | ---------- | --- | --- | ------ |
+| 1 CPU (as in `docker-compose.yml`) | 40/s | 2,390 | 40/s | 160 ms | 280 ms | 0 |
+| 1 CPU | maximum | 5,067 | **85/s** | 480 ms | 590 ms | 0 |
+| 4 CPUs | 120/s | 3,488 | 120/s | 50 ms | 94 ms | 0 |
+| 4 CPUs | maximum | 15,694 | **265/s** | 150 ms | 190 ms | 0 |
+
+After the two maximum runs, the number of jobs in PostgreSQL matched the number of messages in RabbitMQ.
+
+**Whole pipeline** — submit, PhoBERT inference with the trained model, rules, database and signed webhook, with 2 worker processes of 2 threads each on the CPU:
+
+| Run | Webhooks received | Throughput |
+| --- | ----------------- | ---------- |
+| 1,000 short comments, `WORKER_CONCURRENCY=20`, 2 runs | 1,000 of 1,000 each time | 883 / 824 jobs per minute |
+| 1,000 short comments, `WORKER_CONCURRENCY=50` as in `docker-compose.yml`, 3 runs | 1,000 of 1,000 each time | **962 / 840 / 955 jobs per minute** |
+| 400 comments, one of the 2 workers killed after 8 s | 400 of 400 | 508 jobs per minute |
+
+The worker is the bottleneck, not the API. The workers ran directly on the host. Images were not measured.
+
+To repeat the API test:
+
+```bash
+pip install -r tests/requirements.txt
+docker compose -p vietcms-test -f docker-compose.test.yml -f docker-compose.loadtest.yml up -d --build --wait
+REQUESTS_PER_SECOND_PER_USER=8 locust -f tests/locustfile.py --headless \
+    -H http://127.0.0.1:58000 -u 40 -r 4 -t 70s --reset-stats --only-summary
+```
+
+`python tests/measure_pipeline.py --jobs 1000` measures the whole pipeline once a worker and a dispatcher are running. The dispatcher must allow the script's local receiver: `WEBHOOK_ALLOWED_PRIVATE_ORIGINS=http://127.0.0.1:9000`.
+
+---
+
 ## Services Reference
 
 ### Moderation API (`services/moderation-api`)
@@ -373,15 +450,14 @@ docker-compose up -d --scale moderation-worker=4
 ### Moderation Worker (`services/moderation-worker`)
 - **Purpose:** Async content analysis using AI models
 - **Pipeline:** Text preprocessing → PhoBERT inference → Rule-based checks → Ensemble scoring
-- **Modalities:** Text, Image (NSFW + OCR), Audio (Whisper STT)
+- **Modalities:** Text, Image (NSFW + OCR). Audio is sent to manual review
 - **Labels:** `toxicity`, `hate`, `harassment`, `threat`, `sexual`, `spam`, `pii`
 - **Actions:** `allowed`, `review`, `reject`
 
 ### Webhook Dispatcher (`services/webhook-dispatcher`)
 - **Purpose:** Delivers moderation results to client webhook URLs
-- **Features:** HMAC signature verification, retry logic (configurable max retries)
+- **Features:** HMAC signatures, retries with exponential backoff in RabbitMQ, dead-letter queue (`webhook_dead`)
 - **Security:** Sends only to public addresses, checked when it connects. Redirects are not followed, and only the start of the response is read.
-- **Tests:** `cd services/webhook-dispatcher`, then `python -m pytest tests`
 
 ### Admin UI (`services/admin-ui`)
 - **Framework:** Vite + React + Tailwind CSS
@@ -409,7 +485,7 @@ npm install
 
 ```bash
 cd client-sdk/python
-pip install -r requirements.txt
+pip install .
 ```
 
 ---
@@ -436,7 +512,7 @@ The Moderation API exposes Prometheus metrics via `prometheus-fastapi-instrument
 | `make down`          | Stop all services                   |
 | `make logs`          | Follow logs for all services        |
 | `make migrate`       | Run Alembic database migrations     |
-| `make test`          | Run test suite                      |
+| `make test`          | Run unit and integration tests      |
 | `make clean`         | Stop services and remove volumes    |
 | `make create-admin`  | Create default admin user           |
 | `make setup-demo`    | Set up the demo client application  |
@@ -518,7 +594,10 @@ VietCMS/
 │   ├── prometheus.yml
 │   └── grafana/
 │
-└── tests/                      # Integration tests
+├── docker-compose.test.yml     # Services for the integration tests
+├── docker-compose.loadtest.yml # Adds the API for the load test
+│
+└── tests/                      # Integration, end-to-end and load tests
 ```
 
 ---

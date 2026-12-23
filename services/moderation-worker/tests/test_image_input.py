@@ -74,13 +74,16 @@ def worker(monkeypatch, moderator):
 class FakeSession:
     rows = []
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        pass
+
     def execute(self, statement, rows):
         FakeSession.rows = rows
 
     def commit(self):
-        pass
-
-    def close(self):
         pass
 
 
@@ -88,7 +91,7 @@ class FakeExchange:
     def __init__(self):
         self.events = []
 
-    async def publish(self, message, routing_key):
+    async def publish(self, message, routing_key, timeout):
         self.events.append(json.loads(message.body))
 
 

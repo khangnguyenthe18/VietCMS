@@ -8,10 +8,12 @@ import hashlib
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 from datetime import datetime
+from functools import partial
 import sys
 from yarl import URL
 
 from config import config
+from queues import DEAD_LETTER_QUEUE, DeliveryQueues, read_attempt
 from safe_connector import connector_for
 
 # Setup logging
@@ -37,6 +39,10 @@ recent_webhooks = {}  # {client_id: [timestamp1, timestamp2, ...]}
 MAX_WEBHOOKS_PER_MINUTE = 10  # Only send 10 webhooks per minute per client
 
 MAX_RESPONSE_BYTES = 4000  # Enough for the 1000 characters that are logged
+
+
+class MalformedJob(Exception):
+    """The message can never be delivered, so retrying it is pointless"""
 
 
 def generate_hmac_signature(secret: str, body: bytes) -> str:
@@ -126,149 +132,154 @@ async def send_webhook(
         return False, 0, str(e)[:1000], 0
 
 
-async def process_webhook(message: aio_pika.IncomingMessage):
-    """Process webhook delivery with retry logic"""
-    async with message.process():
+def load_client(session_factory, client_id: int):
+    """Return (webhook_url, hmac_secret), or None if the client no longer exists"""
+    with session_factory() as db:
+        return db.execute(
+            text("SELECT webhook_url, hmac_secret FROM clients WHERE id = :client_id"),
+            {"client_id": client_id}
+        ).fetchone()
+
+
+def save_webhook_log(session_factory, entry: dict):
+    """Record one delivery attempt"""
+    with session_factory() as db:
+        db.execute(text("""
+            INSERT INTO webhook_logs (
+                job_id, client_id, webhook_url, request_payload,
+                request_headers, response_status_code, response_body,
+                response_time_ms, attempt_number, status, error_message
+            ) VALUES (
+                :job_id, :client_id, :webhook_url, :request_payload,
+                :request_headers, :response_status_code, :response_body,
+                :response_time_ms, :attempt_number, :status, :error_message
+            )
+        """), entry)
+        db.commit()
+
+
+async def record_attempt(session_factory, entry: dict):
+    """Log an attempt. A logging failure must not cause the webhook to be sent again."""
+    try:
+        await asyncio.to_thread(save_webhook_log, session_factory, entry)
+    except Exception as e:
+        logger.error(f"Failed to log webhook for job {entry['job_id']}: {e}")
+
+
+def is_rate_limited(client_id: int, webhook_url: str) -> bool:
+    """Limit webhooks to external tunnels (ngrok, cloudflare) per client and minute"""
+    if not any(domain in webhook_url for domain in ['ngrok', 'cloudflare', 'trycloudflare']):
+        return False
+    
+    now = datetime.utcnow()
+    recent = [ts for ts in recent_webhooks.get(client_id, []) if (now - ts).total_seconds() < 60]
+    limited = len(recent) >= MAX_WEBHOOKS_PER_MINUTE
+    if not limited:
+        recent.append(now)
+    recent_webhooks[client_id] = recent
+    return limited
+
+
+def parse_job(body: bytes) -> dict:
+    """Decode a completed job and build the webhook payload"""
+    try:
+        job = json.loads(body.decode('utf-8'))
+        return {
+            "client_id": job['client_id'],
+            "payload": {
+                "job_id": job['job_id'],
+                "comment_id": job.get('comment_id'),
+                "text": job['text'],
+                "sentiment": job['sentiment'],
+                "moderation_result": job['moderation_result'],
+                "confidence": job['confidence'],
+                "reasoning": job.get('reasoning'),
+                "timestamp": job.get('completed_at', datetime.utcnow().isoformat())
+            }
+        }
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise MalformedJob(f"Malformed job message: {e!r}") from e
+
+
+async def deliver(body: bytes, attempt: int, session_factory) -> bool:
+    """Make one delivery attempt. Returns False if it should be tried again."""
+    job = parse_job(body)
+    client_id, payload = job["client_id"], job["payload"]
+    job_id = payload["job_id"]
+    
+    client = await asyncio.to_thread(load_client, session_factory, client_id)
+    if not client:
+        logger.error(f"Client {client_id} not found, dropping webhook for job {job_id}")
+        return True
+    webhook_url, hmac_secret = client
+    
+    entry = {
+        "job_id": job_id,
+        "client_id": client_id,
+        "webhook_url": webhook_url,
+        "request_payload": json.dumps(payload),
+        "request_headers": json.dumps({"X-Hub-Signature-256": "***"}),
+    }
+    
+    # The limit counts webhooks, not attempts: a retry was already let through once
+    if attempt == 1 and is_rate_limited(client_id, webhook_url):
+        logger.info(f"Skipping webhook for job {job_id} - rate limit reached ({MAX_WEBHOOKS_PER_MINUTE}/min)")
+        await record_attempt(session_factory, {
+            **entry,
+            "response_status_code": None,
+            "response_body": "Skipped - rate limited",
+            "response_time_ms": 0,
+            "attempt_number": 0,
+            "status": "skipped",
+            "error_message": f"Rate limited: {MAX_WEBHOOKS_PER_MINUTE}/min"
+        })
+        return True
+    
+    logger.info(f"Webhook attempt {attempt}/{config.WEBHOOK_MAX_RETRIES} for job {job_id}")
+    success, status_code, response_body, response_time_ms = await send_webhook(
+        webhook_url, hmac_secret, payload, attempt
+    )
+    
+    is_last = attempt >= config.WEBHOOK_MAX_RETRIES
+    await record_attempt(session_factory, {
+        **entry,
+        "response_status_code": status_code if status_code else None,
+        "response_body": response_body,
+        "response_time_ms": response_time_ms,
+        "attempt_number": attempt,
+        "status": "success" if success else ("failed" if is_last else "retrying"),
+        "error_message": response_body if not success else None
+    })
+    return success
+
+
+async def process_webhook(message, queues: DeliveryQueues, session_factory=SessionLocal):
+    """Deliver one webhook, or hand it to the retry or dead-letter queue.
+    
+    The message is acknowledged only after that hand-over, so a crash at any point
+    redelivers it. Clients may therefore receive a webhook twice and should
+    deduplicate by job_id.
+    """
+    async with message.process(requeue=True):
+        attempt = read_attempt(message.headers)
         try:
-            # Parse message
-            job_data = json.loads(message.body.decode('utf-8'))
-            job_id = job_data['job_id']
-            client_id = job_data['client_id']
-            
-            logger.info(f"Processing webhook for job {job_id}")
-            
-            # Get client webhook URL and secret from database
-            db = SessionLocal()
-            try:
-                result = db.execute(
-                    text("SELECT webhook_url, hmac_secret FROM clients WHERE id = :client_id"),
-                    {"client_id": client_id}
-                ).fetchone()
-                
-                if not result:
-                    logger.error(f"Client {client_id} not found")
-                    return
-                
-                webhook_url, hmac_secret = result
-                
-                # Prepare webhook payload
-                payload = {
-                    "job_id": job_id,
-                    "comment_id": job_data.get('comment_id'),
-                    "text": job_data['text'],
-                    "sentiment": job_data['sentiment'],
-                    "moderation_result": job_data['moderation_result'],
-                    "confidence": job_data['confidence'],
-                    "reasoning": job_data.get('reasoning'),
-                    "timestamp": job_data.get('completed_at', datetime.utcnow().isoformat())
-                }
-                
-                # Selective webhook delivery: only send to external URLs if within rate limit
-                should_send_webhook = True
-                now = datetime.utcnow()
-                
-                # Check if webhook URL is external (ngrok, cloudflare, etc.)
-                is_external = any(domain in webhook_url for domain in ['ngrok', 'cloudflare', 'trycloudflare'])
-                
-                if is_external:
-                    # Rate limit external webhooks
-                    if client_id not in recent_webhooks:
-                        recent_webhooks[client_id] = []
-                    
-                    # Clean old timestamps (older than 1 minute)
-                    recent_webhooks[client_id] = [
-                        ts for ts in recent_webhooks[client_id]
-                        if (now - ts).total_seconds() < 60
-                    ]
-                    
-                    # Check rate limit
-                    if len(recent_webhooks[client_id]) >= MAX_WEBHOOKS_PER_MINUTE:
-                        should_send_webhook = False
-                        logger.info(f"Skipping webhook for job {job_id} - rate limit reached ({MAX_WEBHOOKS_PER_MINUTE}/min)")
-                    else:
-                        recent_webhooks[client_id].append(now)
-                
-                # Attempt webhook delivery with retry (only if should_send_webhook is True)
-                if should_send_webhook:
-                    for attempt in range(1, config.WEBHOOK_MAX_RETRIES + 1):
-                        logger.info(f"Webhook attempt {attempt}/{config.WEBHOOK_MAX_RETRIES} for job {job_id}")
-                        
-                        success, status_code, response_body, response_time_ms = await send_webhook(
-                            webhook_url,
-                            hmac_secret,
-                            payload,
-                            attempt
-                        )
-                        
-                        # Log webhook delivery
-                        db.execute(text("""
-                            INSERT INTO webhook_logs (
-                                job_id, client_id, webhook_url, request_payload,
-                                request_headers, response_status_code, response_body,
-                                response_time_ms, attempt_number, status, error_message
-                            ) VALUES (
-                                :job_id, :client_id, :webhook_url, :request_payload,
-                                :request_headers, :response_status_code, :response_body,
-                                :response_time_ms, :attempt_number, :status, :error_message
-                            )
-                        """), {
-                            "job_id": job_id,
-                            "client_id": client_id,
-                            "webhook_url": webhook_url,
-                            "request_payload": json.dumps(payload),
-                            "request_headers": json.dumps({"X-Hub-Signature-256": "***"}),
-                            "response_status_code": status_code if status_code else None,
-                            "response_body": response_body,
-                            "response_time_ms": response_time_ms,
-                            "attempt_number": attempt,
-                            "status": "success" if success else ("retrying" if attempt < config.WEBHOOK_MAX_RETRIES else "failed"),
-                            "error_message": response_body if not success else None
-                        })
-                        db.commit()
-                        
-                        if success:
-                            logger.info(f"Webhook delivered successfully for job {job_id}")
-                            break
-                        
-                        # Wait before retry (exponential backoff)
-                        if attempt < config.WEBHOOK_MAX_RETRIES:
-                            wait_time = 5 * (2 ** (attempt - 1))  # 5s, 10s, 20s
-                            logger.info(f"Retrying in {wait_time}s...")
-                            await asyncio.sleep(wait_time)
-                    else:
-                        logger.error(f"Webhook failed after {config.WEBHOOK_MAX_RETRIES} attempts for job {job_id}")
-                else:
-                    # Log skipped webhook (rate limited)
-                    db.execute(text("""
-                        INSERT INTO webhook_logs (
-                            job_id, client_id, webhook_url, request_payload,
-                            request_headers, response_status_code, response_body,
-                            response_time_ms, attempt_number, status, error_message
-                        ) VALUES (
-                            :job_id, :client_id, :webhook_url, :request_payload,
-                            :request_headers, :response_status_code, :response_body,
-                            :response_time_ms, :attempt_number, :status, :error_message
-                        )
-                    """), {
-                        "job_id": job_id,
-                        "client_id": client_id,
-                        "webhook_url": webhook_url,
-                        "request_payload": json.dumps(payload),
-                        "request_headers": json.dumps({"X-Hub-Signature-256": "***"}),
-                        "response_status_code": None,
-                        "response_body": "Skipped - rate limited",
-                        "response_time_ms": 0,
-                        "attempt_number": 0,
-                        "status": "skipped",
-                        "error_message": f"Rate limited: {MAX_WEBHOOKS_PER_MINUTE}/min"
-                    })
-                    db.commit()
-            
-            finally:
-                db.close()
-        
+            delivered = await deliver(message.body, attempt, session_factory)
+        except MalformedJob as e:
+            logger.error(f"{e}, moving it to '{DEAD_LETTER_QUEUE}'")
+            await queues.bury(message.body, attempt)
+            return
         except Exception as e:
             logger.error(f"Error processing webhook: {e}", exc_info=True)
+            delivered = False
+        
+        if delivered:
+            return
+        if attempt >= config.WEBHOOK_MAX_RETRIES:
+            logger.error(f"Webhook failed after {attempt} attempts, moving it to '{DEAD_LETTER_QUEUE}'")
+            await queues.bury(message.body, attempt)
+            return
+        delay = await queues.schedule_retry(message.body, attempt)
+        logger.info(f"Webhook attempt {attempt} failed, next attempt in {delay}s")
 
 
 async def main():
@@ -303,13 +314,14 @@ async def main():
         # Set prefetch count for high concurrency - process 50 webhooks in parallel
         await channel.set_qos(prefetch_count=50)
         
-        # Declare queue
-        queue = await channel.declare_queue("job_completed", durable=True)
+        # Declare the work, retry and dead-letter queues
+        queues = DeliveryQueues(channel, config.WEBHOOK_RETRY_BASE_SECONDS)
+        queue = await queues.declare(config.WEBHOOK_MAX_RETRIES)
         
         logger.info("Webhook dispatcher ready. Listening on queue 'job_completed'")
         
         # Start consuming
-        await queue.consume(process_webhook)
+        await queue.consume(partial(process_webhook, queues=queues))
         
         # Keep running
         await asyncio.Future()

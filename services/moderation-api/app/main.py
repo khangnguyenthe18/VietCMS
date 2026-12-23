@@ -2,9 +2,11 @@ from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
+import asyncio
 import logging
 
 from app.config import settings
+from app.outbox import run_outbox_relay
 from app.utils.logging import setup_logging
 from app.utils.rabbitmq import rabbitmq_client
 from app.utils.redis_cache import redis_cache
@@ -39,10 +41,14 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"Failed to connect to Redis: {e}")
     
+    relay_task = asyncio.create_task(run_outbox_relay())
+    
     yield
     
     # Shutdown
     logger.info("Shutting down application")
+    relay_task.cancel()
+    await asyncio.gather(relay_task, return_exceptions=True)
     await rabbitmq_client.close()
     redis_cache.disconnect()
 

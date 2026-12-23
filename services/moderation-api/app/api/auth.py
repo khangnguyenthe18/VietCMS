@@ -9,6 +9,7 @@ import logging
 from app.database import get_db
 from app.config import settings
 from app.models import Admin
+from app.utils.passwords import hash_password, is_hashed, verify_password
 
 logger = logging.getLogger(__name__)
 
@@ -56,8 +57,8 @@ async def admin_login(
             detail="Invalid credentials"
         )
     
-    # Verify password (simple comparison for now, should use bcrypt in production)
-    if admin.password_hash != credentials.password:
+    # Verify password
+    if not verify_password(credentials.password, admin.password_hash):
         logger.warning(f"Failed login attempt for admin: {credentials.email}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -70,6 +71,10 @@ async def admin_login(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is disabled"
         )
+    
+    # Accounts created before hashing was added hold a plain-text password: replace it
+    if not is_hashed(admin.password_hash):
+        admin.password_hash = hash_password(credentials.password)
     
     # Update last login
     admin.last_login_at = datetime.utcnow()

@@ -25,6 +25,15 @@ class Settings(BaseSettings):
     RABBITMQ_USER: str = "admin"
     RABBITMQ_PASS: str = "password"
     
+    RABBITMQ_PUBLISH_TIMEOUT_SECONDS: float = 5.0
+    
+    # Outbox relay: publishes messages the request path could not publish.
+    # The minimum age must stay above the publish timeout, so the relay never
+    # races a request that is still publishing.
+    OUTBOX_RELAY_INTERVAL_SECONDS: float = 5.0
+    OUTBOX_RELAY_MIN_AGE_SECONDS: float = 10.0
+    OUTBOX_RELAY_BATCH_SIZE: int = 20
+    
     @property
     def RABBITMQ_URL(self) -> str:
         return f"amqp://{self.RABBITMQ_USER}:{self.RABBITMQ_PASS}@{self.RABBITMQ_HOST}:{self.RABBITMQ_PORT}/"
@@ -41,7 +50,8 @@ class Settings(BaseSettings):
     # Security
     API_SECRET_KEY: str = "change-this-secret-key-in-production"
     JWT_SECRET_KEY: str = "change-this-jwt-secret-key-in-production"
-    API_RATE_LIMIT: int = 1000
+    API_RATE_LIMIT: int = 10000  # Requests per minute, per API key
+    RATE_LIMIT_STORAGE_URI: str = ""  # Defaults to REDIS_URL
     
     # CORS
     API_CORS_ORIGINS: str = "*"  # In production, set specific origins

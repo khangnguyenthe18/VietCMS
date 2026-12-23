@@ -205,7 +205,7 @@ async def get_stats(
     """Get dashboard statistics"""
     
     # Count jobs today
-    from datetime import datetime, timedelta
+    from datetime import datetime
     today = datetime.utcnow().date()
     jobs_today = db.query(Job).filter(
         func.date(Job.created_at) == today
