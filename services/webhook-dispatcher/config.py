@@ -1,6 +1,8 @@
 import os
 from dotenv import load_dotenv
 
+from safe_connector import parse_origins
+
 load_dotenv()
 
 
@@ -29,6 +31,8 @@ class Config:
     # Webhook settings
     WEBHOOK_TIMEOUT = int(os.getenv('WEBHOOK_TIMEOUT', 10))
     WEBHOOK_MAX_RETRIES = int(os.getenv('WEBHOOK_MAX_RETRIES', 3))
+    # Internal origins that webhooks may reach. Empty: public addresses only
+    WEBHOOK_ALLOWED_PRIVATE_ORIGINS = parse_origins(os.getenv('WEBHOOK_ALLOWED_PRIVATE_ORIGINS', ''))
     
     # Logging
     LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO')

@@ -189,6 +189,8 @@ powershell -ExecutionPolicy Bypass -File ./scripts/setup-demo-client.ps1
 bash ./scripts/setup-demo-client.sh
 ```
 
+The demo website receives webhooks inside the Docker network, which the dispatcher refuses by default. Set `WEBHOOK_ALLOWED_PRIVATE_ORIGINS=http://demo-website:5000` in `.env`, then run `docker-compose up -d webhook-dispatcher`.
+
 ### 7. Access the Services
 
 | Service              | URL                              |
@@ -218,6 +220,7 @@ Copy `env-example.txt` to `.env` in the project root. Key variables:
 | `MODEL_PATH`            | Path to PhoBERT model inside the container   | `/app/models/phobert-onnx`   |
 | `MODEL_DEVICE`          | Inference device (`cpu` or `cuda`)           | `cpu`                        |
 | `CONFIDENCE_THRESHOLD`  | Min confidence to flag content (0.0–1.0)     | `0.7`                        |
+| `WEBHOOK_ALLOWED_PRIVATE_ORIGINS` | Internal origins that webhooks may reach, such as `http://demo-website:5000` | *(empty: public addresses only)* |
 | `VITE_API_BASE_URL`     | API base URL for Admin UI                    | `http://localhost/api/v1`    |
 | `LOG_LEVEL`             | Logging level                                | `INFO`                       |
 
@@ -377,6 +380,8 @@ docker-compose up -d --scale moderation-worker=4
 ### Webhook Dispatcher (`services/webhook-dispatcher`)
 - **Purpose:** Delivers moderation results to client webhook URLs
 - **Features:** HMAC signature verification, retry logic (configurable max retries)
+- **Security:** Sends only to public addresses, checked when it connects. Redirects are not followed, and only the start of the response is read.
+- **Tests:** `cd services/webhook-dispatcher`, then `python -m pytest tests`
 
 ### Admin UI (`services/admin-ui`)
 - **Framework:** Vite + React + Tailwind CSS
