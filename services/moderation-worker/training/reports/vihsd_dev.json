@@ -1,0 +1,485 @@
+{
+  "split": "dev",
+  "file_sha256": "1d42bc7e78b796f9a61bb30490171e5d48cbdee41f97c1235754894d28402ff7",
+  "rows": 2672,
+  "checkpoint": {
+    "labels": [
+      "toxicity",
+      "hate"
+    ],
+    "thresholds": [
+      0.75,
+      0.824999988079071
+    ],
+    "max_length": 128
+  },
+  "systems": {
+    "rules_only": {
+      "three_class": {
+        "macro_f1": 0.5076392434162112,
+        "macro_f1_95ci": [
+          0.4797181709253198,
+          0.5361667414662564
+        ],
+        "accuracy": 0.8267215568862275,
+        "per_class": {
+          "CLEAN": {
+            "precision": 0.8904109589041096,
+            "recall": 0.9497716894977168,
+            "f1": 0.9191338930623066,
+            "support": 2190
+          },
+          "OFFENSIVE": {
+            "precision": 0.337037037037037,
+            "recall": 0.42924528301886794,
+            "f1": 0.3775933609958506,
+            "support": 212
+          },
+          "HATE": {
+            "precision": 0.5757575757575758,
+            "recall": 0.14074074074074075,
+            "f1": 0.2261904761904762,
+            "support": 270
+          }
+        },
+        "confusion_matrix": [
+          [
+            2080,
+            92,
+            18
+          ],
+          [
+            111,
+            91,
+            10
+          ],
+          [
+            145,
+            87,
+            38
+          ]
+        ]
+      },
+      "violation_vs_clean": {
+        "macro_f1": 0.7358505651130605,
+        "macro_f1_95ci": [
+          0.7130269928038108,
+          0.7584038604478966
+        ],
+        "accuracy": 0.8630239520958084,
+        "per_class": {
+          "CLEAN": {
+            "precision": 0.8904109589041096,
+            "recall": 0.9497716894977168,
+            "f1": 0.9191338930623066,
+            "support": 2190
+          },
+          "VIOLATION": {
+            "precision": 0.6726190476190477,
+            "recall": 0.46887966804979253,
+            "f1": 0.5525672371638142,
+            "support": 482
+          }
+        },
+        "confusion_matrix": [
+          [
+            2080,
+            110
+          ],
+          [
+            256,
+            226
+          ]
+        ]
+      },
+      "false_blocks": {
+        "clean_comments": 2190,
+        "rejected": 112,
+        "sent_to_review": 30,
+        "share_not_allowed": 0.06484018264840183
+      }
+    },
+    "model_only": {
+      "three_class": {
+        "macro_f1": 0.6866921957398807,
+        "macro_f1_95ci": [
+          0.6567440630971436,
+          0.7140209698884749
+        ],
+        "accuracy": 0.875374251497006,
+        "per_class": {
+          "CLEAN": {
+            "precision": 0.9372177055103884,
+            "recall": 0.9474885844748858,
+            "f1": 0.9423251589464123,
+            "support": 2190
+          },
+          "OFFENSIVE": {
+            "precision": 0.4765957446808511,
+            "recall": 0.5283018867924528,
+            "f1": 0.5011185682326622,
+            "support": 212
+          },
+          "HATE": {
+            "precision": 0.6816143497757847,
+            "recall": 0.562962962962963,
+            "f1": 0.6166328600405679,
+            "support": 270
+          }
+        },
+        "confusion_matrix": [
+          [
+            2075,
+            72,
+            43
+          ],
+          [
+            72,
+            112,
+            28
+          ],
+          [
+            67,
+            51,
+            152
+          ]
+        ]
+      },
+      "violation_vs_clean": {
+        "macro_f1": 0.8360561964944828,
+        "macro_f1_95ci": [
+          0.8168781159497152,
+          0.8534243811167126
+        ],
+        "accuracy": 0.9049401197604791,
+        "per_class": {
+          "CLEAN": {
+            "precision": 0.9372177055103884,
+            "recall": 0.9474885844748858,
+            "f1": 0.9423251589464123,
+            "support": 2190
+          },
+          "VIOLATION": {
+            "precision": 0.7489082969432315,
+            "recall": 0.7116182572614108,
+            "f1": 0.7297872340425532,
+            "support": 482
+          }
+        },
+        "confusion_matrix": [
+          [
+            2075,
+            115
+          ],
+          [
+            139,
+            343
+          ]
+        ]
+      },
+      "false_blocks": {
+        "clean_comments": 2190,
+        "rejected": 43,
+        "sent_to_review": 72,
+        "share_not_allowed": 0.05251141552511415
+      }
+    },
+    "rules_then_model": {
+      "three_class": {
+        "macro_f1": 0.6194154768424385,
+        "macro_f1_95ci": [
+          0.5911087060609647,
+          0.6480600349100029
+        ],
+        "accuracy": 0.8398203592814372,
+        "per_class": {
+          "CLEAN": {
+            "precision": 0.9497153700189753,
+            "recall": 0.9141552511415525,
+            "f1": 0.9315960912052117,
+            "support": 2190
+          },
+          "OFFENSIVE": {
+            "precision": 0.35475578406169667,
+            "recall": 0.6509433962264151,
+            "f1": 0.45923460898502494,
+            "support": 212
+          },
+          "HATE": {
+            "precision": 0.5942857142857143,
+            "recall": 0.3851851851851852,
+            "f1": 0.46741573033707867,
+            "support": 270
+          }
+        },
+        "confusion_matrix": [
+          [
+            2002,
+            141,
+            47
+          ],
+          [
+            50,
+            138,
+            24
+          ],
+          [
+            56,
+            110,
+            104
+          ]
+        ]
+      },
+      "violation_vs_clean": {
+        "macro_f1": 0.8252626727536575,
+        "macro_f1_95ci": [
+          0.8070794014153133,
+          0.8445080727551131
+        ],
+        "accuracy": 0.8899700598802395,
+        "per_class": {
+          "CLEAN": {
+            "precision": 0.9497153700189753,
+            "recall": 0.9141552511415525,
+            "f1": 0.9315960912052117,
+            "support": 2190
+          },
+          "VIOLATION": {
+            "precision": 0.6666666666666666,
+            "recall": 0.7800829875518672,
+            "f1": 0.7189292543021033,
+            "support": 482
+          }
+        },
+        "confusion_matrix": [
+          [
+            2002,
+            188
+          ],
+          [
+            106,
+            376
+          ]
+        ]
+      },
+      "false_blocks": {
+        "clean_comments": 2190,
+        "rejected": 141,
+        "sent_to_review": 79,
+        "share_not_allowed": 0.1004566210045662
+      }
+    },
+    "worker": {
+      "three_class": {
+        "macro_f1": 0.6727596112840367,
+        "macro_f1_95ci": [
+          0.6439670506457346,
+          0.7003970665805287
+        ],
+        "accuracy": 0.8678892215568862,
+        "per_class": {
+          "CLEAN": {
+            "precision": 0.9388407120036513,
+            "recall": 0.9392694063926941,
+            "f1": 0.9390550102716275,
+            "support": 2190
+          },
+          "OFFENSIVE": {
+            "precision": 0.46320346320346323,
+            "recall": 0.5047169811320755,
+            "f1": 0.48306997742663654,
+            "support": 212
+          },
+          "HATE": {
+            "precision": 0.62,
+            "recall": 0.5740740740740741,
+            "f1": 0.5961538461538461,
+            "support": 270
+          }
+        },
+        "confusion_matrix": [
+          [
+            2057,
+            74,
+            59
+          ],
+          [
+            69,
+            107,
+            36
+          ],
+          [
+            65,
+            50,
+            155
+          ]
+        ]
+      },
+      "violation_vs_clean": {
+        "macro_f1": 0.8308982216467171,
+        "macro_f1_95ci": [
+          0.8112852102704703,
+          0.848248662520523
+        ],
+        "accuracy": 0.9000748502994012,
+        "per_class": {
+          "CLEAN": {
+            "precision": 0.9388407120036513,
+            "recall": 0.9392694063926941,
+            "f1": 0.9390550102716275,
+            "support": 2190
+          },
+          "VIOLATION": {
+            "precision": 0.7234927234927235,
+            "recall": 0.7219917012448133,
+            "f1": 0.7227414330218068,
+            "support": 482
+          }
+        },
+        "confusion_matrix": [
+          [
+            2057,
+            133
+          ],
+          [
+            134,
+            348
+          ]
+        ]
+      },
+      "false_blocks": {
+        "clean_comments": 2190,
+        "rejected": 73,
+        "sent_to_review": 93,
+        "share_not_allowed": 0.07579908675799087
+      }
+    }
+  },
+  "rule_triggers": [
+    {
+      "trigger": "vl",
+      "clean": 25,
+      "violation": 12
+    },
+    {
+      "trigger": "rule_based_pii:pii",
+      "clean": 18,
+      "violation": 2
+    },
+    {
+      "trigger": "đéo",
+      "clean": 12,
+      "violation": 20
+    },
+    {
+      "trigger": "cc",
+      "clean": 11,
+      "violation": 10
+    },
+    {
+      "trigger": "three_layer_pipeline:pii",
+      "clean": 10,
+      "violation": 0
+    },
+    {
+      "trigger": "đm",
+      "clean": 5,
+      "violation": 15
+    },
+    {
+      "trigger": "vcl",
+      "clean": 5,
+      "violation": 6
+    },
+    {
+      "trigger": "dm",
+      "clean": 4,
+      "violation": 8
+    },
+    {
+      "trigger": "coi chừng",
+      "clean": 4,
+      "violation": 2
+    },
+    {
+      "trigger": "ngu",
+      "clean": 3,
+      "violation": 31
+    },
+    {
+      "trigger": "dai",
+      "clean": 3,
+      "violation": 0
+    },
+    {
+      "trigger": "mẹ nó",
+      "clean": 2,
+      "violation": 3
+    },
+    {
+      "trigger": "lon",
+      "clean": 2,
+      "violation": 9
+    },
+    {
+      "trigger": "beat",
+      "clean": 2,
+      "violation": 0
+    },
+    {
+      "trigger": "đái",
+      "clean": 2,
+      "violation": 1
+    },
+    {
+      "trigger": "mấy con",
+      "clean": 2,
+      "violation": 0
+    },
+    {
+      "trigger": "chém",
+      "clean": 2,
+      "violation": 0
+    },
+    {
+      "trigger": "cởi áo",
+      "clean": 2,
+      "violation": 0
+    },
+    {
+      "trigger": "địt",
+      "clean": 1,
+      "violation": 4
+    },
+    {
+      "trigger": "lồn",
+      "clean": 1,
+      "violation": 22
+    },
+    {
+      "trigger": "đánh chết",
+      "clean": 1,
+      "violation": 1
+    },
+    {
+      "trigger": "chết đi",
+      "clean": 1,
+      "violation": 1
+    },
+    {
+      "trigger": "bê đê",
+      "clean": 1,
+      "violation": 2
+    },
+    {
+      "trigger": "dam",
+      "clean": 1,
+      "violation": 0
+    },
+    {
+      "trigger": "chết mẹ",
+      "clean": 1,
+      "violation": 3
+    }
+  ]
+}
