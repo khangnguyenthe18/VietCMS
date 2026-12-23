@@ -84,6 +84,24 @@ class Job(Base):
     )
 
 
+class OutboxEvent(Base):
+    """Message waiting to be published to RabbitMQ.
+    
+    Written in the same transaction as the job it belongs to and deleted once the
+    broker has confirmed it, so a broker outage cannot leave a job without a message.
+    """
+    __tablename__ = "outbox_events"
+    
+    id = Column(Integer, primary_key=True)
+    routing_key = Column(String(100), nullable=False)
+    payload = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    
+    __table_args__ = (
+        Index('idx_outbox_events_created_at', 'created_at'),
+    )
+
+
 class WebhookLog(Base):
     """Webhook log model for tracking webhook deliveries"""
     __tablename__ = "webhook_logs"

@@ -1,14 +1,15 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Request
+from sqlalchemy import delete
 from sqlalchemy.orm import Session
 from datetime import datetime
 import logging
 import uuid
 
 from app.database import get_db
-from app.models import Client, Job
+from app.models import Job, OutboxEvent
 from app.schemas import JobSubmitRequest, JobSubmitResponse, APIResponse
 from app.middleware.auth import get_current_client, verify_request_signature
-from app.middleware.rate_limit import limiter
+from app.middleware.rate_limit import limiter, api_rate_limit
 from app.utils.rabbitmq import rabbitmq_client
 
 logger = logging.getLogger(__name__)
@@ -17,7 +18,7 @@ router = APIRouter()
 
 
 @router.post("/submit", response_model=APIResponse, status_code=status.HTTP_202_ACCEPTED)
-@limiter.limit("10000/minute")  # Limit to 10000 requests per minute per IP/client
+@limiter.limit(api_rate_limit)
 async def submit_job(
     request: Request,
     job_request: JobSubmitRequest,
@@ -50,10 +51,6 @@ async def submit_job(
             status='queued'
         )
         
-        db.add(new_job)
-        db.commit()
-        
-        # Publish to RabbitMQ
         job_data = {
             "job_id": job_id,
             "client_id": client.id,
@@ -64,19 +61,34 @@ async def submit_job(
             "created_at": datetime.utcnow().isoformat()
         }
         
-        await rabbitmq_client.publish_job(job_data)
-        
-        logger.info(f"Job {job_id} submitted by client {client.app_id}")
-        
-        # Update client last_used_at
+        # Commit the job and its message together (transactional outbox)
+        event = OutboxEvent(
+            routing_key=rabbitmq_client.queues["moderation_jobs"],
+            payload=job_data
+        )
+        db.add_all([new_job, event])
         client.last_used_at = datetime.utcnow()
+        db.flush()
+        # Read these now: a commit expires all objects, so reading later costs extra queries
+        event_id, created_at, app_id = event.id, new_job.created_at, client.app_id
         db.commit()
+        
+        # Publish right away. If this fails the job is still accepted: the message stays
+        # in the outbox and the relay publishes it once the broker is back.
+        try:
+            await rabbitmq_client.publish_job(job_data)
+            db.execute(delete(OutboxEvent).where(OutboxEvent.id == event_id))
+            db.commit()
+        except Exception as e:
+            logger.warning(f"Job {job_id} left in the outbox: {e!r}")
+        
+        logger.info(f"Job {job_id} submitted by client {app_id}")
         
         # Prepare response
         response_data = JobSubmitResponse(
             job_id=job_id,
             status='queued',
-            created_at=new_job.created_at,
+            created_at=created_at,
             estimated_processing_time_ms=2000
         )
         

@@ -5,7 +5,7 @@ from datetime import datetime
 import logging
 
 from app.database import get_db
-from app.schemas import HealthResponse, APIResponse
+from app.schemas import HealthResponse
 from app.config import settings
 from app.utils.rabbitmq import rabbitmq_client
 

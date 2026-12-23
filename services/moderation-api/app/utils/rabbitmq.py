@@ -1,3 +1,4 @@
+import asyncio
 import aio_pika
 import json
 import logging
@@ -22,8 +23,6 @@ class RabbitMQClient:
     
     async def connect(self):
         """Establish connection to RabbitMQ"""
-        import asyncio
-        
         max_retries = 5
         retry_delay = 2
         
@@ -64,30 +63,29 @@ class RabbitMQClient:
                     logger.error("Max retries reached. Unable to connect to RabbitMQ")
                     raise
     
+    async def publish(self, routing_key: str, payload: Dict[str, Any]):
+        """Publish a persistent message and wait for the broker to confirm it.
+        
+        Fails fast when the broker is unavailable: callers keep the message in the
+        outbox, so a request must not wait for a reconnect.
+        """
+        if not self.exchange:
+            raise ConnectionError("RabbitMQ is not connected")
+        
+        message = aio_pika.Message(
+            body=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+            delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+            content_type='application/json'
+        )
+        await asyncio.wait_for(
+            self.exchange.publish(message, routing_key=routing_key),
+            timeout=settings.RABBITMQ_PUBLISH_TIMEOUT_SECONDS
+        )
+    
     async def publish_job(self, job_data: Dict[str, Any]):
         """Publish a moderation job to the queue"""
-        if not self.exchange:
-            await self.connect()
-        
-        try:
-            message_body = json.dumps(job_data, ensure_ascii=False)
-            
-            message = aio_pika.Message(
-                body=message_body.encode('utf-8'),
-                delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-                content_type='application/json'
-            )
-            
-            await self.exchange.publish(
-                message,
-                routing_key=self.queues["moderation_jobs"]
-            )
-            
-            logger.info(f"Published job {job_data.get('job_id')} to queue")
-        
-        except Exception as e:
-            logger.error(f"Failed to publish job: {e}")
-            raise
+        await self.publish(self.queues["moderation_jobs"], job_data)
+        logger.info(f"Published job {job_data.get('job_id')} to queue")
     
     async def publish_job_completed(self, job_data: Dict[str, Any]):
         """Publish job completion event"""
