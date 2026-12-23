@@ -162,7 +162,6 @@ PROFANITY_STEMS = {
     'deo': {
         'patterns': [
             r'\bđéo\b',
-            r'\bđ[éèe]o\b',
             r'\bđé[0o]\b',
             r'\bd[eé]o\b',
             r'\bđell\b',
@@ -353,7 +352,7 @@ SPAM_PATTERNS = {
     },
     'gambling': {
         'patterns': [
-            r'\b(nhà\s*cái|bóng\s*đá|lô\s*đề|xổ\s*số|tài\s*xỉu|nổ\s*hũ|bắn\s*cá)\b',
+            r'\b(nhà\s*cái|cá\s*(độ|cược)|lô\s*đề|xổ\s*số|tài\s*xỉu|nổ\s*hũ|bắn\s*cá)\b',
             r'\b(soi\s*kèo|chốt\s*số|bạch\s*thủ)\b',
             r'\b(bet|casino|game\s*bài)\b',
         ],
@@ -828,10 +827,11 @@ class EnhancedRuleChecker:
                         })
                         break
                 
-                # Also check stripped pattern on no-diacritics version
+                # Also check words typed without diacritics. Stripping the text first
+                # would turn harmless words into profanity ("các" -> "cac")
                 if not findings or findings[-1]['key'] != key:
                     if compiled['stripped']:
-                        match = compiled['stripped'].search(text_no_diacritics)
+                        match = compiled['stripped'].search(text_lower)
                         if match:
                             # Double-check not in safe context
                             if not self._is_in_safe_context(text, key, safe_contexts):

@@ -1,391 +1,238 @@
 """
-Training Pipeline for Multi-Task PhoBERT Moderation Model
+Training loop for the multi-task PhoBERT moderation model.
 
-Features:
-- Focal Loss for class imbalance
-- Class weighting
-- Over/under sampling
-- Data augmentation
-- Early stopping on Macro-F1
-- Mixed precision training
-- Gradient accumulation
+- Weighted BCE (or focal loss) against class imbalance
+- Thresholds tuned on the dev split after every epoch
+- Early stopping on macro F1 over the ViHSD classes
+- Mixed precision on GPU, gradient accumulation
 """
 
-import torch
-import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
-from torch.cuda.amp import autocast, GradScaler
-from transformers import AutoTokenizer, get_linear_schedule_with_warmup
-from sklearn.metrics import f1_score, precision_recall_fscore_support, classification_report
-from sklearn.model_selection import train_test_split
-import pandas as pd
-import numpy as np
-from typing import Dict, List, Tuple, Optional
-from pathlib import Path
-import logging
-from tqdm import tqdm
 import json
+import logging
 import os
 import sys
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset
+from tqdm import tqdm
+from transformers import get_linear_schedule_with_warmup
+from transformers.trainer_pt_utils import LengthGroupedSampler
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from models.multitask_phobert import MultiTaskPhoBERT, MultiTaskLoss, FocalLoss
-from nlp.preprocessing_advanced import preprocess_for_phobert, augment_drop_diacritics, augment_teencode, augment_insert_chars
-from nlp.taxonomy import get_label_list, DEFAULT_LABELS
+from models.multitask_phobert import MultiTaskLoss, MultiTaskPhoBERT
+from training.metrics import tune_thresholds
 
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
 class ModerationDataset(Dataset):
-    """Dataset for Vietnamese content moderation"""
-    
+    """Comments that are preprocessed and tokenized once, padded per batch"""
+
     def __init__(
         self,
         texts: List[str],
         labels_multi: np.ndarray,  # [N, num_labels]
         severity_labels: np.ndarray,  # [N]
         tokenizer,
-        max_length: int = 256,
-        augment: bool = False,
-        augment_prob: float = 0.3
+        preprocess: Callable[[str], Tuple[str, Dict]],
+        max_length: int = 128
     ):
-        self.texts = texts
+        processed = [preprocess(text)[0] for text in texts]
+        self.input_ids = tokenizer(processed, max_length=max_length, truncation=True)['input_ids']
         self.labels_multi = labels_multi
         self.severity_labels = severity_labels
-        self.tokenizer = tokenizer
-        self.max_length = max_length
-        self.augment = augment
-        self.augment_prob = augment_prob
-    
-    def __len__(self):
-        return len(self.texts)
-    
-    def __getitem__(self, idx):
-        text = self.texts[idx]
-        
-        # Apply augmentation during training
-        if self.augment and np.random.random() < self.augment_prob:
-            aug_choice = np.random.choice(['diacritics', 'teencode', 'insert', 'none'])
-            
-            if aug_choice == 'diacritics':
-                text = augment_drop_diacritics(text, ratio=0.3)
-            elif aug_choice == 'teencode':
-                text = augment_teencode(text, ratio=0.2)
-            elif aug_choice == 'insert':
-                text = augment_insert_chars(text, ratio=0.1)
-        
-        # Preprocess (with word segmentation for PhoBERT)
-        processed_text, _ = preprocess_for_phobert(text)
-        
-        # Tokenize
-        encoding = self.tokenizer(
-            processed_text,
-            max_length=self.max_length,
-            padding='max_length',
-            truncation=True,
-            return_tensors='pt'
-        )
-        
+
+    def __len__(self) -> int:
+        return len(self.input_ids)
+
+    def __getitem__(self, idx: int) -> Dict:
         return {
-            'input_ids': encoding['input_ids'].squeeze(0),
-            'attention_mask': encoding['attention_mask'].squeeze(0),
-            'labels_multi': torch.tensor(self.labels_multi[idx], dtype=torch.float),
-            'severity_labels': torch.tensor(self.severity_labels[idx], dtype=torch.float)
+            'input_ids': self.input_ids[idx],
+            'labels_multi': self.labels_multi[idx],
+            'severity_labels': self.severity_labels[idx]
         }
 
 
+def make_collate(tokenizer) -> Callable[[List[Dict]], Dict[str, torch.Tensor]]:
+    """Batch builder that pads to the longest comment in the batch"""
+
+    def collate(items: List[Dict]) -> Dict[str, torch.Tensor]:
+        batch = dict(tokenizer.pad(
+            {'input_ids': [item['input_ids'] for item in items]},
+            return_tensors='pt'
+        ))
+        batch['labels_multi'] = torch.tensor(np.stack([i['labels_multi'] for i in items]), dtype=torch.float)
+        batch['severity_labels'] = torch.tensor([i['severity_labels'] for i in items], dtype=torch.float)
+        return batch
+
+    return collate
+
+
+def predict_probs(model: MultiTaskPhoBERT, loader: DataLoader, device: str) -> np.ndarray:
+    """Label probabilities [N, num_labels] in the order of the loader"""
+    model.eval()
+    chunks = []
+    with torch.no_grad():
+        for batch in tqdm(loader, desc="Evaluating"):
+            outputs = model(
+                input_ids=batch['input_ids'].to(device),
+                attention_mask=batch['attention_mask'].to(device)
+            )
+            chunks.append(torch.sigmoid(outputs['multi_label_logits']).float().cpu().numpy())
+    return np.vstack(chunks)
+
+
 class ModerationTrainer:
-    """Trainer for multi-task moderation model"""
-    
+    """Trainer for the multi-task moderation model"""
+
     def __init__(
         self,
         model: MultiTaskPhoBERT,
         tokenizer,
         train_dataset: ModerationDataset,
         val_dataset: ModerationDataset,
+        checkpoint_config: Dict,
         output_dir: str = "./checkpoints",
-        batch_size: int = 16,
-        gradient_accumulation_steps: int = 2,
+        batch_size: int = 32,
+        gradient_accumulation_steps: int = 1,
         learning_rate: float = 2e-5,
-        num_epochs: int = 10,
+        num_epochs: int = 5,
         warmup_ratio: float = 0.1,
         max_grad_norm: float = 1.0,
-        use_focal_loss: bool = True,
+        use_focal_loss: bool = False,
         focal_gamma: float = 2.0,
         class_weights: Optional[torch.Tensor] = None,
-        early_stopping_patience: int = 3,
-        device: str = 'cuda' if torch.cuda.is_available() else 'cpu'
+        early_stopping_patience: int = 2,
+        seed: int = 42,
+        device: str = 'cpu'
     ):
         self.model = model.to(device)
         self.tokenizer = tokenizer
-        self.train_dataset = train_dataset
-        self.val_dataset = val_dataset
+        self.checkpoint_config = checkpoint_config
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        
-        self.batch_size = batch_size
         self.gradient_accumulation_steps = gradient_accumulation_steps
-        self.learning_rate = learning_rate
         self.num_epochs = num_epochs
-        self.warmup_ratio = warmup_ratio
         self.max_grad_norm = max_grad_norm
         self.early_stopping_patience = early_stopping_patience
         self.device = device
-        
-        # Loss function
+
         self.criterion = MultiTaskLoss(
             num_labels=model.num_labels,
             use_focal_loss=use_focal_loss,
             focal_gamma=focal_gamma,
             class_weights=class_weights.to(device) if class_weights is not None else None
         )
-        
-        # Data loaders
-        self.train_loader = DataLoader(
-            train_dataset,
-            batch_size=batch_size,
-            shuffle=True,
-            num_workers=4,
-            pin_memory=True
+        self.val_severity = np.asarray(val_dataset.severity_labels)
+        self._build_loaders(train_dataset, val_dataset, batch_size, seed)
+        self._build_optimizer(learning_rate, warmup_ratio)
+
+        self.best_f1 = -1.0
+        self.history: List[Dict] = []
+
+    def _build_loaders(self, train_dataset, val_dataset, batch_size: int, seed: int):
+        collate = make_collate(self.tokenizer)
+        # Comments of similar length share a batch, so little time goes to padding
+        sampler = LengthGroupedSampler(
+            batch_size,
+            lengths=[len(ids) for ids in train_dataset.input_ids],
+            generator=torch.Generator().manual_seed(seed)
         )
-        
-        self.val_loader = DataLoader(
-            val_dataset,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=4,
-            pin_memory=True
-        )
-        
-        # Optimizer
-        self.optimizer = torch.optim.AdamW(
-            model.parameters(),
-            lr=learning_rate,
-            weight_decay=0.01
-        )
-        
-        # Scheduler
-        total_steps = len(self.train_loader) * num_epochs // gradient_accumulation_steps
-        warmup_steps = int(total_steps * warmup_ratio)
-        
+        self.train_loader = DataLoader(train_dataset, batch_size, sampler=sampler, collate_fn=collate)
+        self.val_loader = DataLoader(val_dataset, batch_size * 2, shuffle=False, collate_fn=collate)
+
+    def _build_optimizer(self, learning_rate: float, warmup_ratio: float):
+        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=learning_rate, weight_decay=0.01)
+        steps_per_epoch = -(-len(self.train_loader) // self.gradient_accumulation_steps)
+        total_steps = steps_per_epoch * self.num_epochs
         self.scheduler = get_linear_schedule_with_warmup(
             self.optimizer,
-            num_warmup_steps=warmup_steps,
+            num_warmup_steps=int(total_steps * warmup_ratio),
             num_training_steps=total_steps
         )
-        
-        # Mixed precision training
-        self.scaler = GradScaler() if device == 'cuda' else None
-        
-        # Metrics tracking
-        self.best_f1 = 0.0
-        self.patience_counter = 0
-        self.history = {
-            'train_loss': [],
-            'val_loss': [],
-            'val_f1_macro': [],
-            'val_f1_per_label': []
-        }
-    
+        self.use_amp = self.device.startswith('cuda')
+        self.scaler = torch.amp.GradScaler('cuda') if self.use_amp else None
+
+    def _batch_loss(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
+        batch = {key: value.to(self.device) for key, value in batch.items()}
+        with torch.autocast(device_type='cuda' if self.use_amp else 'cpu', enabled=self.use_amp):
+            outputs = self.model(input_ids=batch['input_ids'], attention_mask=batch['attention_mask'])
+            loss, _ = self.criterion(
+                outputs['multi_label_logits'], batch['labels_multi'],
+                outputs['severity_logits'], batch['severity_labels']
+            )
+        return loss
+
+    def _optimizer_step(self):
+        if self.scaler is not None:
+            self.scaler.unscale_(self.optimizer)
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+        if self.scaler is not None:
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+        else:
+            self.optimizer.step()
+        self.scheduler.step()
+        self.optimizer.zero_grad()
+
     def train_epoch(self) -> float:
-        """Train one epoch"""
+        """Train one epoch and return the mean loss"""
         self.model.train()
-        total_loss = 0
-        
-        progress_bar = tqdm(self.train_loader, desc="Training")
-        
-        for step, batch in enumerate(progress_bar):
-            # Move to device
-            input_ids = batch['input_ids'].to(self.device)
-            attention_mask = batch['attention_mask'].to(self.device)
-            labels_multi = batch['labels_multi'].to(self.device)
-            severity_labels = batch['severity_labels'].to(self.device)
-            
-            # Forward pass with mixed precision
-            if self.scaler is not None:
-                with autocast():
-                    outputs = self.model(
-                        input_ids=input_ids,
-                        attention_mask=attention_mask,
-                        labels_multi=labels_multi,
-                        severity_labels=severity_labels
-                    )
-                    loss = outputs['loss'] / self.gradient_accumulation_steps
-                
-                # Backward pass
-                self.scaler.scale(loss).backward()
-                
-                # Gradient accumulation
-                if (step + 1) % self.gradient_accumulation_steps == 0:
-                    self.scaler.unscale_(self.optimizer)
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
-                    self.scaler.step(self.optimizer)
-                    self.scaler.update()
-                    self.scheduler.step()
-                    self.optimizer.zero_grad()
-            else:
-                outputs = self.model(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    labels_multi=labels_multi,
-                    severity_labels=severity_labels
-                )
-                loss = outputs['loss'] / self.gradient_accumulation_steps
-                loss.backward()
-                
-                if (step + 1) % self.gradient_accumulation_steps == 0:
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
-                    self.optimizer.step()
-                    self.scheduler.step()
-                    self.optimizer.zero_grad()
-            
-            total_loss += loss.item() * self.gradient_accumulation_steps
-            progress_bar.set_postfix({'loss': total_loss / (step + 1)})
-        
-        return total_loss / len(self.train_loader)
-    
-    def evaluate(self) -> Tuple[float, Dict]:
-        """Evaluate on validation set"""
-        self.model.eval()
-        total_loss = 0
-        all_preds = []
-        all_labels = []
-        all_severity_preds = []
-        all_severity_labels = []
-        
-        with torch.no_grad():
-            for batch in tqdm(self.val_loader, desc="Evaluating"):
-                input_ids = batch['input_ids'].to(self.device)
-                attention_mask = batch['attention_mask'].to(self.device)
-                labels_multi = batch['labels_multi'].to(self.device)
-                severity_labels = batch['severity_labels'].to(self.device)
-                
-                # Forward pass
-                outputs = self.model(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    labels_multi=labels_multi,
-                    severity_labels=severity_labels
-                )
-                
-                total_loss += outputs['loss'].item()
-                
-                # Get predictions
-                preds = self.model.predict(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask
-                )
-                
-                all_preds.append(preds['multi_label_preds'].cpu().numpy())
-                all_labels.append(labels_multi.cpu().numpy())
-                all_severity_preds.append(preds['severity_preds'].cpu().numpy())
-                all_severity_labels.append(severity_labels.cpu().numpy())
-        
-        # Concatenate all batches
-        all_preds = np.vstack(all_preds)
-        all_labels = np.vstack(all_labels)
-        all_severity_preds = np.concatenate(all_severity_preds)
-        all_severity_labels = np.concatenate(all_severity_labels)
-        
-        # Compute metrics
-        avg_loss = total_loss / len(self.val_loader)
-        
-        # Per-label F1 scores
-        f1_per_label = []
-        label_names = [label.value for label in DEFAULT_LABELS]
-        
-        for i, label_name in enumerate(label_names):
-            f1 = f1_score(all_labels[:, i], all_preds[:, i], average='binary', zero_division=0)
-            f1_per_label.append((label_name, f1))
-        
-        # Macro F1 (average across all labels)
-        f1_macro = np.mean([f1 for _, f1 in f1_per_label])
-        
-        # Severity accuracy
-        severity_acc = (all_severity_preds == all_severity_labels).mean()
-        
-        metrics = {
-            'loss': avg_loss,
-            'f1_macro': f1_macro,
-            'f1_per_label': f1_per_label,
-            'severity_accuracy': severity_acc
-        }
-        
-        return f1_macro, metrics
-    
-    def train(self):
-        """Full training loop"""
-        logger.info(f"Starting training for {self.num_epochs} epochs")
-        logger.info(f"Train samples: {len(self.train_dataset)}")
-        logger.info(f"Val samples: {len(self.val_dataset)}")
-        logger.info(f"Batch size: {self.batch_size}")
-        logger.info(f"Gradient accumulation steps: {self.gradient_accumulation_steps}")
-        logger.info(f"Effective batch size: {self.batch_size * self.gradient_accumulation_steps}")
-        logger.info(f"Device: {self.device}")
-        
-        for epoch in range(self.num_epochs):
-            logger.info(f"\n{'='*60}")
-            logger.info(f"Epoch {epoch + 1}/{self.num_epochs}")
-            logger.info(f"{'='*60}")
-            
-            # Train
+        total_loss, num_batches = 0.0, len(self.train_loader)
+        progress = tqdm(self.train_loader, desc="Training")
+
+        for step, batch in enumerate(progress, start=1):
+            loss = self._batch_loss(batch)
+            scaled = loss / self.gradient_accumulation_steps
+            (self.scaler.scale(scaled) if self.scaler is not None else scaled).backward()
+            if step % self.gradient_accumulation_steps == 0 or step == num_batches:
+                self._optimizer_step()
+            total_loss += loss.item()
+            progress.set_postfix({'loss': total_loss / step}, refresh=False)
+
+        return total_loss / num_batches
+
+    def evaluate(self) -> Tuple[float, List[float]]:
+        """Best dev macro F1 and the thresholds that reach it"""
+        probs = predict_probs(self.model, self.val_loader, self.device)
+        thresholds, f1 = tune_thresholds(self.val_severity, probs)
+        return f1, thresholds
+
+    def train(self) -> float:
+        """Train until the last epoch or early stopping. Returns the best dev macro F1"""
+        epochs_without_gain = 0
+        for epoch in range(1, self.num_epochs + 1):
             train_loss = self.train_epoch()
-            self.history['train_loss'].append(train_loss)
-            logger.info(f"Train Loss: {train_loss:.4f}")
-            
-            # Evaluate
-            val_f1, metrics = self.evaluate()
-            self.history['val_loss'].append(metrics['loss'])
-            self.history['val_f1_macro'].append(val_f1)
-            self.history['val_f1_per_label'].append(metrics['f1_per_label'])
-            
-            logger.info(f"Val Loss: {metrics['loss']:.4f}")
-            logger.info(f"Val F1 (Macro): {val_f1:.4f}")
-            logger.info(f"Severity Accuracy: {metrics['severity_accuracy']:.4f}")
-            logger.info("\nPer-label F1 scores:")
-            for label_name, f1 in metrics['f1_per_label']:
-                logger.info(f"  {label_name}: {f1:.4f}")
-            
-            # Early stopping based on Macro F1
+            val_f1, thresholds = self.evaluate()
+            self.history.append({
+                'epoch': epoch, 'train_loss': train_loss,
+                'dev_macro_f1': val_f1, 'thresholds': thresholds
+            })
+            logger.info(f"Epoch {epoch}: loss={train_loss:.4f} dev macro F1={val_f1:.4f} thresholds={thresholds}")
+            self.save_history()
+
             if val_f1 > self.best_f1:
-                self.best_f1 = val_f1
-                self.patience_counter = 0
-                
-                # Save best model
-                self.save_checkpoint('best_model')
-                logger.info(f"✅ New best F1: {val_f1:.4f} - Model saved!")
-            else:
-                self.patience_counter += 1
-                logger.info(f"No improvement. Patience: {self.patience_counter}/{self.early_stopping_patience}")
-                
-                if self.patience_counter >= self.early_stopping_patience:
-                    logger.info("Early stopping triggered!")
-                    break
-            
-            # Save checkpoint every epoch
-            self.save_checkpoint(f'epoch_{epoch+1}')
-        
-        # Save final model and history
-        self.save_checkpoint('final_model')
-        self.save_history()
-        
-        logger.info(f"\n{'='*60}")
-        logger.info(f"Training completed!")
-        logger.info(f"Best F1 (Macro): {self.best_f1:.4f}")
-        logger.info(f"{'='*60}")
-    
-    def save_checkpoint(self, name: str):
-        """Save model checkpoint"""
+                self.best_f1, epochs_without_gain = val_f1, 0
+                self.save_checkpoint('best_model', thresholds)
+                continue
+            epochs_without_gain += 1
+            if epochs_without_gain >= self.early_stopping_patience:
+                logger.info("Early stopping")
+                break
+
+        return self.best_f1
+
+    def save_checkpoint(self, name: str, thresholds: List[float]):
+        """Save the backbone, the tokenizer and task_heads.pt for the worker"""
         checkpoint_dir = self.output_dir / name
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        
-        # Save model
         self.model.phobert.save_pretrained(checkpoint_dir)
         self.tokenizer.save_pretrained(checkpoint_dir)
-        
-        # Save task heads
+
         torch.save({
             'multi_label_classifier': self.model.multi_label_classifier.state_dict(),
             'severity_regressor': self.model.severity_regressor.state_dict(),
@@ -393,115 +240,25 @@ class ModerationTrainer:
             'config': {
                 'num_labels': self.model.num_labels,
                 'num_severity_levels': self.model.num_severity_levels,
-                'use_span_detection': self.model.use_span_detection
+                'use_span_detection': self.model.use_span_detection,
+                'thresholds': thresholds,
+                **self.checkpoint_config
             }
         }, checkpoint_dir / 'task_heads.pt')
-        
         logger.info(f"Checkpoint saved to {checkpoint_dir}")
-    
+
     def save_history(self):
-        """Save training history"""
-        history_path = self.output_dir / 'training_history.json'
-        
-        # Convert to serializable format
-        history = {
-            'train_loss': self.history['train_loss'],
-            'val_loss': self.history['val_loss'],
-            'val_f1_macro': self.history['val_f1_macro'],
-            'best_f1': self.best_f1
-        }
-        
-        with open(history_path, 'w') as f:
-            json.dump(history, f, indent=2)
-        
-        logger.info(f"Training history saved to {history_path}")
+        best = max(epoch['dev_macro_f1'] for epoch in self.history)
+        history = {'best_dev_macro_f1': best, 'epochs': self.history}
+        (self.output_dir / 'training_history.json').write_text(json.dumps(history, indent=2), encoding='utf-8')
 
 
 def compute_class_weights(labels: np.ndarray) -> torch.Tensor:
     """
-    Compute class weights for imbalanced dataset
-    
-    Args:
-        labels: [N, num_labels] binary matrix
-        
-    Returns:
-        weights: [num_labels] tensor
+    Weight of the positive class per label: sqrt(negatives / positives)
+
+    The square root keeps rare labels from dominating the loss.
     """
-    num_samples = labels.shape[0]
-    num_labels = labels.shape[1]
-    
-    weights = []
-    for i in range(num_labels):
-        pos_count = labels[:, i].sum()
-        neg_count = num_samples - pos_count
-        
-        # Inverse frequency weighting
-        if pos_count > 0:
-            weight = neg_count / pos_count
-        else:
-            weight = 1.0
-        
-        weights.append(weight)
-    
-    return torch.tensor(weights, dtype=torch.float)
-
-
-if __name__ == "__main__":
-    # Example training script
-    logger.info("Loading datasets...")
-    
-    # TODO: Load your actual dataset
-    # For now, create dummy data
-    num_samples = 1000
-    texts = [f"Sample text {i}" for i in range(num_samples)]
-    labels = np.random.randint(0, 2, (num_samples, 7))
-    severities = np.random.randint(0, 3, num_samples)
-    
-    # Split
-    train_texts, val_texts, train_labels, val_labels, train_sev, val_sev = train_test_split(
-        texts, labels, severities, test_size=0.2, random_state=42
-    )
-    
-    # Tokenizer
-    tokenizer = AutoTokenizer.from_pretrained('vinai/phobert-base-v2')
-    
-    # Datasets
-    train_dataset = ModerationDataset(
-        train_texts, train_labels, train_sev,
-        tokenizer, max_length=256, augment=True
-    )
-    
-    val_dataset = ModerationDataset(
-        val_texts, val_labels, val_sev,
-        tokenizer, max_length=256, augment=False
-    )
-    
-    # Compute class weights
-    class_weights = compute_class_weights(train_labels)
-    logger.info(f"Class weights: {class_weights}")
-    
-    # Model
-    model = MultiTaskPhoBERT(
-        num_labels=7,
-        use_span_detection=False  # Disable for this example
-    )
-    
-    # Trainer
-    trainer = ModerationTrainer(
-        model=model,
-        tokenizer=tokenizer,
-        train_dataset=train_dataset,
-        val_dataset=val_dataset,
-        output_dir="./checkpoints",
-        batch_size=16,
-        gradient_accumulation_steps=2,
-        learning_rate=2e-5,
-        num_epochs=10,
-        use_focal_loss=True,
-        focal_gamma=2.0,
-        class_weights=class_weights
-    )
-    
-    # Train
-    trainer.train()
-
+    positives = labels.sum(axis=0)
+    ratio = (len(labels) - positives) / np.maximum(positives, 1)
+    return torch.tensor(np.where(positives > 0, np.sqrt(ratio), 1.0), dtype=torch.float)

@@ -144,14 +144,9 @@ echo "Starting training with recommended settings..."
 python training/train_full.py \
     --data-dir ./datasets \
     --output-dir ./checkpoints \
-    --batch-size 16 \
-    --gradient-accumulation 2 \
-    --epochs 10 \
+    --batch-size 32 \
+    --epochs 5 \
     --learning-rate 2e-5 \
-    --max-length 256 \
-    --use-focal-loss \
-    --focal-gamma 2.0 \
-    --augment-prob 0.3 \
     --device cuda
 EOF
 
@@ -278,8 +273,8 @@ ls datasets/
 ```
 
 If some datasets are missing, download manually:
-- ViHSD: https://github.com/ongocthanhvan/ViHSD
-- ViHOS: https://github.com/tarudesu/ViHOS
+- ViHSD: https://huggingface.co/datasets/uitnlp/vihsd (log in and accept the terms)
+- ViHOS: https://github.com/phusroyal/ViHOS
 - UIT-ViCTSD: Contact nlp@uit.edu.vn
 
 ### 2. Train the Model
@@ -294,9 +289,8 @@ If some datasets are missing, download manually:
 python training/train_full.py \
     --data-dir ./datasets \
     --output-dir ./checkpoints \
-    --batch-size 16 \
-    --epochs 10 \
-    --use-focal-loss
+    --batch-size 32 \
+    --epochs 5
 ```
 
 ### 3. Test Inference

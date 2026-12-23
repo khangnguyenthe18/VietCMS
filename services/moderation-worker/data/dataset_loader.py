@@ -17,6 +17,8 @@ from nlp.taxonomy import ModerationLabel, SeverityLevel, DATASET_SOURCES
 
 logger = logging.getLogger(__name__)
 
+VIHSD_LABELS = ['CLEAN', 'OFFENSIVE', 'HATE']  # index = label_id in the official files
+
 
 class DatasetLoader:
     """Load and process Vietnamese moderation datasets"""
@@ -25,11 +27,40 @@ class DatasetLoader:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         
+    def load_vihsd_split(self, split: str) -> pd.DataFrame:
+        """
+        Load one official ViHSD split with columns [text, label, toxicity, hate, severity]
+
+        Reads the files of https://huggingface.co/datasets/uitnlp/vihsd
+        (columns free_text, label_id). Columns text, label also work.
+        """
+        file_path = self.data_dir / "ViHSD" / f"{split}.csv"
+        if not file_path.exists():
+            raise FileNotFoundError(
+                f"{file_path} not found. Accept the terms at "
+                "https://huggingface.co/datasets/uitnlp/vihsd, then run "
+                "python data/download_datasets.py --dataset vihsd"
+            )
+
+        # Comments such as "null" or "NA" are text, not missing values
+        data = pd.read_csv(file_path, keep_default_na=False)
+        data = data.rename(columns={'free_text': 'text'})
+        if 'label_id' in data.columns:
+            data['label'] = data['label_id'].astype(int).map(dict(enumerate(VIHSD_LABELS)))
+
+        unknown = ~data['label'].isin(VIHSD_LABELS)
+        if unknown.any():
+            raise ValueError(f"{file_path}: {int(unknown.sum())} rows without a valid label")
+
+        data['severity'] = data['label'].map(VIHSD_LABELS.index)
+        data['toxicity'] = (data['severity'] > 0).astype(int)
+        data['hate'] = (data['severity'] == 2).astype(int)
+        return data[['text', 'label', 'toxicity', 'hate', 'severity']]
+
     def load_vihsd(self) -> pd.DataFrame:
         """
         Load ViHSD dataset (Vietnamese Hate Speech Detection)
         
-        Expected format: CSV with columns [text, label]
         Labels: CLEAN, OFFENSIVE, HATE
         
         Returns:
@@ -39,15 +70,14 @@ class DatasetLoader:
         
         if not vihsd_path.exists():
             logger.warning(f"ViHSD dataset not found at {vihsd_path}")
-            logger.info("Download from: https://github.com/ongocthanhvan/ViHSD")
+            logger.info("Download from: https://huggingface.co/datasets/uitnlp/vihsd")
             return pd.DataFrame()
         
         # Load train/dev/test files
         dfs = []
         for split in ['train', 'dev', 'test']:
-            file_path = vihsd_path / f"{split}.csv"
-            if file_path.exists():
-                df = pd.read_csv(file_path)
+            if (vihsd_path / f"{split}.csv").exists():
+                df = self.load_vihsd_split(split)
                 df['split'] = split
                 dfs.append(df)
         
@@ -58,22 +88,11 @@ class DatasetLoader:
         # Combine all splits
         data = pd.concat(dfs, ignore_index=True)
         
-        # Map labels to taxonomy
-        data['toxicity'] = (data['label'].isin(['OFFENSIVE', 'HATE'])).astype(int)
-        data['hate'] = (data['label'] == 'HATE').astype(int)
         data['harassment'] = 0  # Not annotated in ViHSD
         data['threat'] = 0
         data['sexual'] = 0
         data['spam'] = 0
         data['pii'] = 0
-        
-        # Map severity
-        severity_map = {
-            'CLEAN': SeverityLevel.CLEAN,
-            'OFFENSIVE': SeverityLevel.MODERATE,
-            'HATE': SeverityLevel.SEVERE
-        }
-        data['severity'] = data['label'].map(severity_map).astype(int)
         
         logger.info(f"Loaded ViHSD: {len(data)} samples")
         logger.info(f"  CLEAN: {(data['label'] == 'CLEAN').sum()}")
@@ -146,7 +165,7 @@ class DatasetLoader:
         
         if not victsd_path.exists():
             logger.warning(f"UIT-ViCTSD dataset not found at {victsd_path}")
-            logger.info("Contact authors or check: https://github.com/sonlam1102/viet-text-normalize")
+            logger.info("Download from: https://github.com/tarudesu/ViCTSD")
             return pd.DataFrame()
         
         # Load files
