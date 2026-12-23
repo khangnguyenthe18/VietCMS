@@ -1,0 +1,11 @@
+# Downloaded and trained weights are mounted at /app/models, not built into the image
+models/*
+!models/*.py
+
+.env
+.venv/
+venv/
+**/__pycache__/
+.pytest_cache/
+tests/
+*.rar
