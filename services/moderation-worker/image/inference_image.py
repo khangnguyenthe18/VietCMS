@@ -1,14 +1,18 @@
 from transformers import AutoImageProcessor, AutoModelForImageClassification
 from PIL import Image, ImageFilter, ImageEnhance, ImageOps
-import requests
 import torch
-import io
 import logging
 import numpy as np
 import re
 import unicodedata
 
+from .image_input import MAX_PIXELS, load_image
+
 logger = logging.getLogger(__name__)
+
+# What the client reads when an image fails. The cause can describe the internal network or files,
+# so it goes to the worker log only.
+IMAGE_ERROR_REASONING = "Image could not be processed, manual review needed"
 
 # ==================== CRITICAL OCR WORDS ====================
 # ONLY CHECK FOR CLEARLY TOXIC WORDS - EXACT MATCH ONLY
@@ -254,8 +258,9 @@ class ImageModerationInference:
             if width < 500 or height < 500:
                 scale = max(500 / width, 500 / height)
                 new_size = (int(width * scale), int(height * scale))
-                upscaled = image.resize(new_size, Image.LANCZOS)
-                variants.append(("upscaled", np.array(upscaled)))
+                if new_size[0] * new_size[1] <= MAX_PIXELS:  # a very narrow image would become huge
+                    upscaled = image.resize(new_size, Image.LANCZOS)
+                    variants.append(("upscaled", np.array(upscaled)))
             
             # 4. Invert colors (for dark backgrounds)
             inverted = ImageOps.invert(image.convert("RGB"))
@@ -358,25 +363,11 @@ class ImageModerationInference:
             logger.error(f"EasyOCR extraction failed: {e}")
             return ""
 
-    def predict(self, image_url_or_path_or_bytes):
+    def predict(self, image_source):
+        """Moderate an image from a client: an http(s) URL, base64 data, bytes or BytesIO"""
         try:
             # 1. Load image
-            if isinstance(image_url_or_path_or_bytes, (str, bytes, io.BytesIO)):
-                if isinstance(image_url_or_path_or_bytes, str):
-                    if image_url_or_path_or_bytes.startswith('http'):
-                        response = requests.get(image_url_or_path_or_bytes, stream=True, timeout=10)
-                        response.raise_for_status()
-                        image = Image.open(response.raw)
-                    else:
-                        image = Image.open(image_url_or_path_or_bytes)
-                else:
-                    # Bytes or BytesIO
-                    if isinstance(image_url_or_path_or_bytes, bytes):
-                        image = Image.open(io.BytesIO(image_url_or_path_or_bytes))
-                    else:
-                        image = Image.open(image_url_or_path_or_bytes)
-            else:
-                raise ValueError("Invalid image input type")
+            image = load_image(image_source)
             
             # Ensure RGB
             if image.mode != "RGB":
@@ -492,5 +483,5 @@ class ImageModerationInference:
                 'sentiment': 'neutral',
                 'label': 'error',
                 'confidence': 0.0,
-                'reasoning': f"Image processing error: {str(e)}"
+                'reasoning': IMAGE_ERROR_REASONING
             }
