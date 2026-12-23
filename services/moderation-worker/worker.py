@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import io
 import aio_pika
 import json
 import logging
@@ -9,6 +11,14 @@ import sys
 import time
 
 from config import config
+from results import (
+    AUDIO_RESULT,
+    build_completion_event,
+    build_db_update,
+    error_result,
+    normalize_result,
+    parse_job,
+)
 
 # Import inference modules
 try:
@@ -45,6 +55,7 @@ publisher_exchange = None
 # Batch processing settings
 BATCH_SIZE = 32
 BATCH_TIMEOUT = 0.2  # 200ms
+REQUEUE_DELAY = 5  # Seconds to wait before a failed batch is tried again
 job_queue = asyncio.Queue()
 
 # --- Load Models ---
@@ -91,252 +102,149 @@ async def process_job(message: aio_pika.IncomingMessage):
     await job_queue.put(message)
 
 
-async def process_batch(messages):
-    """Process a batch of messages handling mixed types (text, image, audio)"""
-    if not messages:
-        return
+def decode_base64_file(data_string):
+    """Decode base64 string (optionally a data: URL) to bytes"""
+    return base64.b64decode(data_string.split(",", 1)[-1])
 
-    start_time = datetime.utcnow()
-    
-    # 1. Parse all messages & Group by type
-    valid_messages = []
-    job_data_list = []
-    
-    text_indices = []
-    text_inputs = []
-    
-    image_indices = []
-    
-    for idx, msg in enumerate(messages):
-        try:
-            body = json.loads(msg.body.decode('utf-8'))
-            job_data_list.append(body)
-            valid_messages.append(msg)
-            
-            # Determine type (default 'text')
-            job_type = body.get('type', 'text')
-            job_id = body.get('job_id', 'unknown')
-            content_preview = str(body.get('text', ''))[:100]
-            logger.info(f"[DEBUG] Job {job_id}: type='{job_type}', content_preview='{content_preview}...'")
-            
-            if job_type == 'text':
-                text_indices.append(idx)
-                text_inputs.append(body['text'])
-            elif job_type == 'image':
-                image_indices.append(idx)
-            elif job_type == 'audio':
-                # Audio moderation disabled - treat as review
-                logger.warning(f"Audio moderation disabled - job {job_id} marked for manual review")
-                pass
-            else:
-                # Fallback to text if unknown
-                text_indices.append(idx)
-                text_inputs.append(body.get('text', ''))
 
-        except Exception as e:
-            logger.error(f"Failed to parse message: {e}")
-            await msg.nack(requeue=False)
+def is_base64(s):
+    return isinstance(s, str) and (s.startswith('data:') or len(s) > 200 and ' ' not in s)
 
-    if not valid_messages:
-        return
 
-    # Placeholder for all results
-    results = [None] * len(valid_messages)
-    loop = asyncio.get_running_loop()
-
+async def predict_texts(texts):
+    """Run the text model on a batch. If the batch fails, only the text at fault is affected."""
     try:
-        # --- PROCESS TEXT BATCH ---
-        if text_inputs:
-            # Run in executor
-            text_results = await loop.run_in_executor(
-                None, 
-                lambda: text_inference_model.batch_predict(text_inputs, batch_size=len(text_inputs))
-            )
-            # Map back to results
-            for i, res in zip(text_indices, text_results):
-                results[i] = res
-
-        import base64
-        import io
-        import tempfile
-        
-        def decode_base64_file(data_string):
-            """Decode base64 string to bytes"""
-            if ',' in data_string:
-                header, encoded = data_string.split(",", 1)
-            else:
-                encoded = data_string
-            return base64.b64decode(encoded)
-
-        def is_base64(s):
-            return isinstance(s, str) and (s.startswith('data:') or len(s) > 200 and ' ' not in s)
-
-        # --- PROCESS IMAGES ---
-        if image_indices:
-            logger.info(f"[DEBUG] Processing {len(image_indices)} image(s)")
-            if image_inference_model:
-                for idx in image_indices:
-                    content = job_data_list[idx].get('content') or job_data_list[idx].get('text')
-                    job_id = job_data_list[idx].get('job_id', 'unknown')
-                    logger.info(f"[DEBUG] Image {job_id}: is_base64={is_base64(content)}, content_len={len(content) if content else 0}")
-                    
-                    try:
-                        # Handle Base64
-                        if is_base64(content):
-                            # ImageInference can load from bytes/stream usually, but let's check implementation
-                            # inference_image.py uses PIL.Image.open(path) or requests.get(url)
-                            # We can pass BytesIO for PIL
-                            image_bytes = decode_base64_file(content)
-                            logger.info(f"[DEBUG] Image {job_id}: decoded {len(image_bytes)} bytes")
-                            res = await loop.run_in_executor(
-                                None,
-                                lambda: image_inference_model.predict(io.BytesIO(image_bytes))
-                            )
-                        else:
-                            res = await loop.run_in_executor(
-                                None,
-                                lambda: image_inference_model.predict(content)
-                            )
-                        logger.info(f"[DEBUG] Image {job_id} result: {res}")
-                        results[idx] = res
-                    except Exception as e:
-                        logger.error(f"Image processing error for {job_id}: {e}")
-                        results[idx] = {'action': 'review', 'reasoning': f'Error: {str(e)}'}
-            else:
-                for idx in image_indices:
-                    results[idx] = {
-                        'action': 'review',
-                        'confidence': 0.0,
-                        'reasoning': 'Image model not available'
-                    }
-
-        # Audio moderation disabled - no processing
-        
-        # --- FINALIZE & UPDATE DB ---
-        end_time = datetime.utcnow()
-        avg_duration_ms = int((end_time - start_time).total_seconds() * 1000) / len(valid_messages)
-        
-        db_updates = []
-        completion_events = []
-        
-        for i, (job_data, result) in enumerate(zip(job_data_list, results)):
-            if result is None: continue # Should not happen
-            
-            job_id = job_data['job_id']
-            
-            # Normalize result format
-            # New format logic
-            if 'action' in result:
-                moderation_result = result['action'] # 'allowed', 'reject', 'review'
-                sentiment = result.get('sentiment')
-                if not sentiment:
-                     sentiment = 'negative' if moderation_result in ['reject'] else 'positive'
-                
-                confidence = result.get('confidence', 0.0)
-                reasoning = result.get('reasoning', '')
-                
-                if 'labels' in result and result['labels']:
-                    reasoning += f" | Labels: {', '.join(result['labels'])}"
-            else:
-                # Fallback / Old format
-                moderation_result = result.get('moderation_result', 'review')
-                sentiment = result.get('sentiment', 'neutral')
-                confidence = result.get('confidence', 0.0)
-                reasoning = result.get('reasoning', '')
-
-            # Prepare DB update
-            db_updates.append({
-                "job_id": job_id,
-                "status": "completed",
-                "sentiment": sentiment,
-                "moderation_result": moderation_result,
-                "confidence_score": confidence,
-                "reasoning": reasoning,
-                "completed_at": end_time,
-                "processing_duration_ms": int(avg_duration_ms)
-            })
-            
-            # Prepare webhook/event data
-            event_data = {
-                "job_id": job_id,
-                "client_id": job_data['client_id'],
-                "comment_id": job_data.get('comment_id'),
-                "text": job_data.get('text', ''), # original text/url
-                "type": job_data.get('type', 'text'),
-                "sentiment": sentiment,
-                "moderation_result": moderation_result,
-                "confidence": confidence,
-                "reasoning": reasoning,
-                "processing_duration_ms": int(avg_duration_ms),
-                "completed_at": end_time.isoformat()
-            }
-            # Add extra fields if present
-            if 'detected_labels' in result:
-                event_data['detected_labels'] = result['detected_labels']
-            elif 'labels' in result:
-                event_data['detected_labels'] = result['labels']
-                
-            if 'severity_score' in result:
-                event_data['severity_score'] = result['severity_score']
-            
-            if 'transcribed_text' in result:
-                event_data['transcribed_text'] = result['transcribed_text']
-            
-            # Thêm extracted_text từ OCR để debug
-            if 'extracted_text' in result:
-                event_data['extracted_text'] = result['extracted_text']
-                
-            completion_events.append(event_data)
-
-        # Bulk Update DB
-        db = SessionLocal()
-        try:
-            db.execute(
-                text("""
-                    UPDATE jobs 
-                    SET status = :status,
-                        sentiment = :sentiment,
-                        moderation_result = :moderation_result,
-                        confidence_score = :confidence_score,
-                        reasoning = :reasoning,
-                        completed_at = :completed_at,
-                        processing_duration_ms = :processing_duration_ms
-                    WHERE job_id = :job_id
-                """),
-                db_updates
-            )
-            db.commit()
-        except Exception as e:
-            logger.error(f"DB Bulk Update failed: {e}")
-            db.rollback()
-        finally:
-            db.close()
-            
-        # Publish Events & Ack
-        for i, msg in enumerate(valid_messages):
-            # Publish event
-            if publisher_exchange:
-                try:
-                    await publisher_exchange.publish(
-                        aio_pika.Message(
-                            body=json.dumps(completion_events[i]).encode('utf-8'),
-                            delivery_mode=aio_pika.DeliveryMode.PERSISTENT
-                        ),
-                        routing_key="moderation.job.completed"
-                    )
-                except Exception as e:
-                    logger.error(f"Failed to publish event: {e}")
-            
-            # Ack message
-            await msg.ack()
-            
-        logger.info(f"Processed batch of {len(valid_messages)} jobs in {avg_duration_ms*len(valid_messages):.2f}ms")
-
+        return await asyncio.to_thread(
+            text_inference_model.batch_predict, texts, batch_size=len(texts)
+        )
     except Exception as e:
-        logger.error(f"Batch processing failed: {e}", exc_info=True)
-        # Nack all messages to retry
-        for msg in valid_messages:
+        logger.error(f"Text batch failed, retrying one by one: {e}")
+    
+    results = []
+    for content in texts:
+        try:
+            results += await asyncio.to_thread(text_inference_model.batch_predict, [content], batch_size=1)
+        except Exception as e:
+            logger.error(f"Text processing error: {e}")
+            results.append(error_result(e))
+    return results
+
+
+async def predict_image(job):
+    """Run the image model on a base64 image or an image URL"""
+    if not image_inference_model:
+        return {'action': 'review', 'confidence': 0.0, 'reasoning': 'Image model not available'}
+    
+    content = job.get('content') or job['text']
+    try:
+        source = io.BytesIO(decode_base64_file(content)) if is_base64(content) else content
+        return await asyncio.to_thread(image_inference_model.predict, source)
+    except Exception as e:
+        logger.error(f"Image processing error for {job['job_id']}: {e}")
+        return error_result(e)
+
+
+async def run_models(jobs):
+    """Return one result per job, in the same order"""
+    results = [None] * len(jobs)
+    text_indices = []
+    
+    for i, job in enumerate(jobs):
+        job_type = job.get('type', 'text')
+        if job_type == 'image':
+            results[i] = await predict_image(job)
+        elif job_type == 'audio':
+            logger.warning(f"Audio moderation disabled - job {job['job_id']} marked for manual review")
+            results[i] = AUDIO_RESULT
+        else:
+            text_indices.append(i)
+    
+    if text_indices:
+        text_results = await predict_texts([jobs[i]['text'] for i in text_indices])
+        for i, result in zip(text_indices, text_results):
+            results[i] = result
+    return results
+
+
+def save_results(db_updates):
+    """Write a batch of results in one transaction"""
+    with SessionLocal() as db:
+        db.execute(
+            text("""
+                UPDATE jobs 
+                SET status = :status,
+                    sentiment = :sentiment,
+                    moderation_result = :moderation_result,
+                    confidence_score = :confidence_score,
+                    reasoning = :reasoning,
+                    completed_at = :completed_at,
+                    processing_duration_ms = :processing_duration_ms
+                WHERE job_id = :job_id
+            """),
+            db_updates
+        )
+        db.commit()
+
+
+async def publish_and_ack(msg, event):
+    """Finish a job. If its event cannot be published, the job is queued again."""
+    try:
+        await publisher_exchange.publish(
+            aio_pika.Message(
+                body=json.dumps(event).encode('utf-8'),
+                delivery_mode=aio_pika.DeliveryMode.PERSISTENT
+            ),
+            routing_key="moderation.job.completed",
+            timeout=10
+        )
+    except Exception as e:
+        logger.error(f"Failed to publish event for job {event['job_id']}, requeueing: {e}")
+        await msg.nack(requeue=True)
+        return
+    await msg.ack()
+
+
+async def process_batch(messages):
+    """Process a batch of messages handling mixed types (text, image, audio)
+    
+    A message is acknowledged only after its result is stored and its event is
+    published, so a failure at any point leads to another attempt.
+    """
+    batch = []
+    for msg in messages:
+        try:
+            batch.append((msg, parse_job(msg.body)))
+        except ValueError as e:
+            logger.error(f"Dropping malformed message: {e}")
+            await msg.nack(requeue=False)
+    if not batch:
+        return
+    
+    start_time = datetime.utcnow()
+    try:
+        jobs = [job for _, job in batch]
+        results = await run_models(jobs)
+        
+        completed_at = datetime.utcnow()
+        total_ms = (completed_at - start_time).total_seconds() * 1000
+        duration_ms = int(total_ms / len(batch))
+        
+        db_updates, events = [], []
+        for job, result in zip(jobs, results):
+            outcome = normalize_result(result)
+            db_updates.append(build_db_update(job, outcome, completed_at, duration_ms))
+            events.append(build_completion_event(job, result, outcome, completed_at, duration_ms))
+        await asyncio.to_thread(save_results, db_updates)
+    except Exception as e:
+        logger.error(f"Batch processing failed, requeueing {len(batch)} jobs: {e}", exc_info=True)
+        await asyncio.sleep(REQUEUE_DELAY)
+        for msg, _ in batch:
             await msg.nack(requeue=True)
+        return
+    
+    for (msg, _), event in zip(batch, events):
+        await publish_and_ack(msg, event)
+    logger.info(f"Processed batch of {len(batch)} jobs in {total_ms:.2f}ms")
 
 
 async def batch_processor_task():
@@ -431,7 +339,7 @@ async def main():
     
     # Keep running
     try:
-        await asyncio.Future()
+        await processor
     finally:
         await connection.close()
 

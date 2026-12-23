@@ -1,0 +1,8 @@
+# Enough for the unit tests, which replace the models with fakes (no PyTorch needed)
+sqlalchemy==2.0.23
+psycopg2-binary==2.9.9
+aio-pika==9.3.1
+python-dotenv==1.0.0
+pytest==7.4.3
+pytest-asyncio==0.21.1
+pytest-cov==4.1.0

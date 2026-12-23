@@ -29,6 +29,8 @@ class Config:
     # Webhook settings
     WEBHOOK_TIMEOUT = int(os.getenv('WEBHOOK_TIMEOUT', 10))
     WEBHOOK_MAX_RETRIES = int(os.getenv('WEBHOOK_MAX_RETRIES', 3))
+    # Delay before the second attempt, doubled for each further one
+    WEBHOOK_RETRY_BASE_SECONDS = int(os.getenv('WEBHOOK_RETRY_BASE_SECONDS', 5))
     
     # Logging
     LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO')
