@@ -1,6 +1,10 @@
 # Environment
 .env
 .env.local
+ngrok.yml
+
+# Generated repo dump (can contain secrets)
+repomix-output.xml
 
 # Python
 __pycache__/

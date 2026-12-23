@@ -1,5 +1,5 @@
 version: 2
-authtoken: 38LwQdiJUdGlpbNhO74ABDLgyJ7_6M3HrgwmJaNBAQxm9ZCDd
+authtoken: YOUR_NGROK_AUTHTOKEN
 
 tunnels:
   vietcms:

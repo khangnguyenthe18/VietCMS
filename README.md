@@ -401,6 +401,7 @@ The Moderation API exposes Prometheus metrics via `prometheus-fastapi-instrument
 ### Ngrok (for Admin UI / API)
 
 ```bash
+cp ngrok.example.yml ngrok.yml   # then set your own authtoken in ngrok.yml
 ngrok http 80 --config ngrok.yml
 ```
 
@@ -418,7 +419,7 @@ VietCMS/
 ├── .env                        # Environment configuration (from env-example.txt)
 ├── env-example.txt             # Example environment variables
 ├── Makefile                    # Development shortcuts
-├── ngrok.yml                   # Ngrok tunnel configuration
+├── ngrok.example.yml           # Example Ngrok config (copy to ngrok.yml)
 │
 ├── nginx/                      # Reverse proxy config
 │   └── default.conf

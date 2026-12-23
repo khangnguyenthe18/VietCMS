@@ -7,6 +7,7 @@ docker-compose up -d
 
 **Ngrok (cho Admin UI):**
 ```bash
+    cp ngrok.example.yml ngrok.yml   # rồi điền authtoken của bạn vào ngrok.yml
     ngrok http 80 --config ngrok.yml
 ``` 
 
