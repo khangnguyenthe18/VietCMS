@@ -147,7 +147,7 @@ services:
       - MODEL_DEVICE=${MODEL_DEVICE}
       - LOG_LEVEL=${LOG_LEVEL}
       - HF_HOME=/app/models
-      - OCRSPACE_API_KEY=${OCRSPACE_API_KEY:-K82899048288957}
+      - OCRSPACE_API_KEY=${OCRSPACE_API_KEY:-helloworld}
     depends_on:
       postgres:
         condition: service_healthy

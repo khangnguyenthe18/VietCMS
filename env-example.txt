@@ -41,6 +41,9 @@ MODEL_PATH=/app/models/phobert-onnx
 MODEL_DEVICE=cpu
 # Higher confidence threshold = fewer false positives (only block clearly toxic content)
 CONFIDENCE_THRESHOLD=0.7
+# OCR.space key for reading text in images. 'helloworld' is a shared test key with low limits,
+# so replace it with your own key in .env
+OCRSPACE_API_KEY=helloworld
 
 # Webhook - Optimized for speed
 # Reduced timeout for faster processing (5s instead of 10s)
