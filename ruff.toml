@@ -1,0 +1,11 @@
+target-version = "py311"
+
+[lint]
+# Syntax errors and Pyflakes: undefined names, unused imports and variables.
+select = ["E9", "F"]
+
+[lint.per-file-ignores]
+# Older modules with unused imports and placeholder-free f-strings. Remove a line when cleaning one up.
+"demo-client-website/**" = ["F401", "F541", "F841"]
+"scripts/**" = ["F401", "F541"]
+"services/moderation-worker/{audio,data,image,models,nlp,training}/**" = ["F401", "F541", "F841"]

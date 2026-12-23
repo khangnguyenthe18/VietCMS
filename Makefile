@@ -1,4 +1,4 @@
-.PHONY: help build up down logs test migrate clean create-admin
+.PHONY: help build up down logs test test-unit test-integration migrate clean create-admin
 
 help:
 	@echo "VietCMS Moderation Service - Development Commands"
@@ -8,7 +8,7 @@ help:
 	@echo "make down        - Stop all services"
 	@echo "make logs        - View logs"
 	@echo "make migrate     - Run database migrations"
-	@echo "make test        - Run tests"
+	@echo "make test        - Run unit and integration tests"
 	@echo "make clean       - Clean up volumes and images"
 	@echo "make create-admin - Create default admin user"
 
@@ -28,8 +28,18 @@ logs:
 migrate:
 	docker-compose exec moderation-api alembic upgrade head
 
-test:
-	docker-compose exec moderation-api pytest tests/
+test: test-unit test-integration
+
+test-unit:
+	cd services/moderation-api && python -m pytest
+	cd services/webhook-dispatcher && python -m pytest
+	cd services/moderation-worker && python -m pytest
+	cd client-sdk/python && python -m pytest
+
+test-integration:
+	docker compose -p vietcms-test -f docker-compose.test.yml up -d --wait
+	python -m pytest tests/integration
+	docker compose -p vietcms-test -f docker-compose.test.yml down
 
 clean:
 	docker-compose down -v

@@ -1,0 +1,39 @@
+# The API with the same image, process count and limits as docker-compose.yml, for load tests.
+# Always pass -p, as explained in docker-compose.test.yml.
+#
+#     docker compose -p vietcms-test -f docker-compose.test.yml -f docker-compose.loadtest.yml up -d --build --wait
+
+services:
+  moderation-api:
+    build: ${API_BUILD_CONTEXT:-./services/moderation-api}
+    command: >
+      sh -c "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000
+      --workers 4 --limit-concurrency 1000 --backlog 2048"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: vietcms_test
+      POSTGRES_USER: vietcms
+      POSTGRES_PASSWORD: test-only-password
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USER: vietcms
+      RABBITMQ_PASS: test-only-password
+      REDIS_HOST: redis
+      JWT_SECRET_KEY: test-only-secret-for-the-load-test
+      API_RATE_LIMIT: "1000000"
+      LOG_LEVEL: INFO
+    ports:
+      - "127.0.0.1:58000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+    cpus: ${API_CPUS:-1}
+    mem_limit: 1g
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
