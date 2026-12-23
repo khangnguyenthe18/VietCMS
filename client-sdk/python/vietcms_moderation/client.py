@@ -2,15 +2,24 @@ import hmac
 import hashlib
 import json
 import requests
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any
+
+from .exceptions import ModerationAPIError, parse_error
 
 
-class ModerationAPIError(Exception):
-    """Exception raised for API errors"""
-    def __init__(self, status_code: int, error: Dict[str, Any]):
-        self.status_code = status_code
-        self.error = error
-        super().__init__(f"API Error {status_code}: {error.get('message')}")
+def _encode_job(text: str, comment_id: Optional[str], metadata: Optional[Dict[str, Any]]) -> bytes:
+    """Build the request body. The signature covers these exact bytes, so send them unchanged."""
+    payload: Dict[str, Any] = {"text": text}
+    if comment_id:
+        payload["comment_id"] = comment_id
+    if metadata:
+        payload["metadata"] = metadata
+    return json.dumps(payload, ensure_ascii=False).encode('utf-8')
+
+
+def _sign(hmac_secret: str, body: bytes) -> str:
+    """Generate the HMAC-SHA256 signature header for a request body"""
+    return "sha256=" + hmac.new(hmac_secret.encode('utf-8'), body, hashlib.sha256).hexdigest()
 
 
 class ModerationClient:
@@ -34,15 +43,6 @@ class ModerationClient:
             'Content-Type': 'application/json'
         })
     
-    def _generate_signature(self, body: str) -> str:
-        """Generate HMAC-SHA256 signature for request body"""
-        signature = hmac.new(
-            self.hmac_secret.encode('utf-8'),
-            body.encode('utf-8'),
-            hashlib.sha256
-        ).hexdigest()
-        return f"sha256={signature}"
-    
     def submit_job(
         self,
         text: str,
@@ -50,18 +50,8 @@ class ModerationClient:
         metadata: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """Submit a comment for moderation"""
-        payload = {"text": text}
-        
-        if comment_id:
-            payload["comment_id"] = comment_id
-        
-        if metadata:
-            payload["metadata"] = metadata
-        
-        body = json.dumps(payload, ensure_ascii=False)
-        signature = self._generate_signature(body)
-        
-        headers = {'X-Hub-Signature-256': signature}
+        body = _encode_job(text, comment_id, metadata)
+        headers = {'X-Hub-Signature-256': _sign(self.hmac_secret, body)}
         
         response = self.session.post(
             f"{self.base_url}/submit",
@@ -73,10 +63,7 @@ class ModerationClient:
         if response.status_code == 202:
             return response.json()['data']
         else:
-            raise ModerationAPIError(
-                response.status_code,
-                response.json().get('error', {})
-            )
+            raise ModerationAPIError(response.status_code, parse_error(response.text))
     
     def get_job_status(self, job_id: str) -> Dict[str, Any]:
         """Get status of a job"""
@@ -88,10 +75,7 @@ class ModerationClient:
         if response.status_code == 200:
             return response.json()['data']
         else:
-            raise ModerationAPIError(
-                response.status_code,
-                response.json().get('error', {})
-            )
+            raise ModerationAPIError(response.status_code, parse_error(response.text))
     
     def close(self):
         """Close session"""
@@ -110,22 +94,10 @@ class AsyncModerationClient:
         """Submit a comment for moderation (async)"""
         import aiohttp
         
-        payload = {"text": text}
-        if comment_id:
-            payload["comment_id"] = comment_id
-        if metadata:
-            payload["metadata"] = metadata
-        
-        body = json.dumps(payload, ensure_ascii=False)
-        signature = hmac.new(
-            self.hmac_secret.encode('utf-8'),
-            body.encode('utf-8'),
-            hashlib.sha256
-        ).hexdigest()
-        
+        body = _encode_job(text, comment_id, metadata)
         headers = {
             'X-API-Key': self.api_key,
-            'X-Hub-Signature-256': f"sha256={signature}",
+            'X-Hub-Signature-256': _sign(self.hmac_secret, body),
             'Content-Type': 'application/json'
         }
         
@@ -135,8 +107,7 @@ class AsyncModerationClient:
                     data = await response.json()
                     return data['data']
                 else:
-                    error = await response.json()
-                    raise ModerationAPIError(response.status, error.get('error', {}))
+                    raise ModerationAPIError(response.status, parse_error(await response.text()))
     
     async def get_job_status(self, job_id: str):
         """Get status of a job (async)"""
@@ -150,6 +121,5 @@ class AsyncModerationClient:
                     data = await response.json()
                     return data['data']
                 else:
-                    error = await response.json()
-                    raise ModerationAPIError(response.status, error.get('error', {}))
+                    raise ModerationAPIError(response.status, parse_error(await response.text()))
 

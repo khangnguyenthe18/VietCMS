@@ -1,7 +1,7 @@
 import axios, { AxiosInstance } from 'axios';
 import crypto from 'crypto';
 import { ModerationClientConfig, SubmitJobParams, JobResult, JobStatus } from './types';
-import { ModerationAPIError } from './errors';
+import { ModerationAPIError, parseError } from './errors';
 
 export class ModerationClient {
   private apiKey: string;
@@ -56,7 +56,7 @@ export class ModerationClient {
       if (error.response) {
         throw new ModerationAPIError(
           error.response.status,
-          error.response.data.error || {}
+          parseError(error.response.data)
         );
       }
       throw error;
@@ -71,7 +71,7 @@ export class ModerationClient {
       if (error.response) {
         throw new ModerationAPIError(
           error.response.status,
-          error.response.data.error || {}
+          parseError(error.response.data)
         );
       }
       throw error;
