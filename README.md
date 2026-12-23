@@ -7,6 +7,7 @@
 ## 📋 Table of Contents
 
 - [Overview](#overview)
+- [Model Status](#model-status)
 - [Architecture](#architecture)
 - [Tech Stack](#tech-stack)
 - [Prerequisites](#prerequisites)
@@ -29,12 +30,52 @@
 **VietCMS** (Vietnamese Content Moderation Service) is a production-ready platform that automatically moderates user-generated content in Vietnamese. It provides:
 
 - **Multi-modal moderation** — Text, image (NSFW detection + OCR), and audio (speech-to-text) analysis.
-- **AI-powered NLP pipeline** — Built on [PhoBERT](https://github.com/VinAIResearch/PhoBERT) (Vietnamese BERT) with multi-task classification for toxicity, hate speech, harassment, threats, sexual content, spam, and PII detection.
+- **AI-powered NLP pipeline** — Built on [PhoBERT](https://github.com/VinAIResearch/PhoBERT) (Vietnamese BERT) fine-tuned for toxicity and hate speech. Harassment, threats, sexual content, spam and PII are detected by rules (see [Model Status](#model-status)).
 - **Rule-based + ML ensemble** — Combines deep-learning inference with rule-based checks, toxic word dictionaries, and variant detection for robust moderation.
 - **Async job processing** — RabbitMQ-based message queue for high-throughput, scalable content processing (1,000+ jobs/minute).
 - **Webhook notifications** — Real-time moderation results delivered to client applications via webhooks with HMAC signature verification.
 - **Admin dashboard** — A modern web UI for managing clients, reviewing moderation results, and monitoring system health.
 - **Client SDKs** — Ready-to-use SDKs for Node.js and Python.
+
+---
+
+## Model Status
+
+<!-- MODEL_STATUS_START -->
+PhoBERT base v2 was fine-tuned on ViHSD for two labels. The checkpoint is **not included in this repository**. Without `task_heads.pt` in `MODEL_PATH` the worker logs a warning and only the rules detect violations.
+
+| Label | Decided by | Reason |
+| --- | --- | --- |
+| `toxicity`, `hate` | Model (rules if no checkpoint is loaded) | Annotated in ViHSD (classes OFFENSIVE and HATE) |
+| `harassment`, `threat`, `sexual`, `spam`, `pii` | Rules | No public Vietnamese dataset with a matching annotation was found |
+
+**Results on the ViHSD test split** (6,680 comments, classes CLEAN, OFFENSIVE and HATE):
+
+| System | Macro F1 (95% interval) | CLEAN comments not allowed |
+| --- | --- | --- |
+| Rules before the substring fix (commit `0db22e8`) | 0.415 (0.400 to 0.430) | 25.1% |
+| Rules now | 0.477 (0.458 to 0.494) | 6.7% |
+| Any rule hit first, then the model | 0.579 (0.562 to 0.597) | 10.9% |
+| Model only | 0.636 (0.617 to 0.653) | 5.8% |
+| **Worker: model for its labels, rules for the others** | **0.628 (0.610 to 0.646)** | **8.4%** |
+
+"Not allowed" means rejected or sent to review. It includes phone numbers and spam, which ViHSD marks as CLEAN.
+
+| Model only | Precision | Recall | F1 | Comments |
+| --- | --- | --- | --- | --- |
+| CLEAN | 0.935 | 0.942 | 0.939 | 5,548 |
+| OFFENSIVE | 0.344 | 0.430 | 0.382 | 444 |
+| HATE | 0.671 | 0.522 | 0.587 | 688 |
+
+Confusion matrices for every system are in `services/moderation-worker/training/reports/`.
+
+- **Dataset:** [ViHSD](https://huggingface.co/datasets/uitnlp/vihsd), 33,400 social media comments, official train/dev/test split. Research use only.
+- **Duplicates:** 1,558 training comments that also appear in dev or test and 1,441 repeated ones were removed, which leaves 21,049. The test split is unchanged.
+- **Test protocol:** the preprocessing and the thresholds were chosen on dev, then the test split was scored. The order of rules and model was changed afterwards, for a reason that dev shows too (macro F1 0.619 to 0.673), and the worker row was scored after that change. All results come from one training run (seed 42), so differences of about 0.01 are not meaningful.
+- **Weak spots:** OFFENSIVE is often confused with both other classes. On dev the model misses comments without diacritics, abbreviations such as "vc" or "đ", and indirect insults. 32% of the violations in the test split are predicted as CLEAN.
+- **Meaning of `hate`:** ViHSD uses HATE for abuse aimed at a person or a group, which is wider than hate against protected groups.
+- **Licence:** PhoBERT base v2 is AGPL-3.0. Check it and the ViHSD terms before you publish or sell a trained checkpoint.
+<!-- MODEL_STATUS_END -->
 
 ---
 
@@ -148,6 +189,8 @@ powershell -ExecutionPolicy Bypass -File ./scripts/setup-demo-client.ps1
 bash ./scripts/setup-demo-client.sh
 ```
 
+The demo website receives webhooks inside the Docker network, which the dispatcher refuses by default. Set `WEBHOOK_ALLOWED_PRIVATE_ORIGINS=http://demo-website:5000` in `.env`, then run `docker-compose up -d webhook-dispatcher`.
+
 ### 7. Access the Services
 
 | Service              | URL                              |
@@ -177,6 +220,7 @@ Copy `env-example.txt` to `.env` in the project root. Key variables:
 | `MODEL_PATH`            | Path to PhoBERT model inside the container   | `/app/models/phobert-onnx`   |
 | `MODEL_DEVICE`          | Inference device (`cpu` or `cuda`)           | `cpu`                        |
 | `CONFIDENCE_THRESHOLD`  | Min confidence to flag content (0.0–1.0)     | `0.7`                        |
+| `WEBHOOK_ALLOWED_PRIVATE_ORIGINS` | Internal origins that webhooks may reach, such as `http://demo-website:5000` | *(empty: public addresses only)* |
 | `VITE_API_BASE_URL`     | API base URL for Admin UI                    | `http://localhost/api/v1`    |
 | `LOG_LEVEL`             | Logging level                                | `INFO`                       |
 
@@ -235,38 +279,39 @@ Vietnamese moderation datasets can be downloaded using the included script:
 
 ```bash
 cd services/moderation-worker
-python data/download_datasets.py --data-dir ./datasets --dataset all
+python data/download_datasets.py --data-dir ./datasets --dataset vihsd
 ```
 
-Available datasets:
+| Dataset | Used for | Access and terms |
+| --- | --- | --- |
+| **ViHSD** | Training, dev and test | https://huggingface.co/datasets/uitnlp/vihsd. Log in to Hugging Face and accept the terms. Research use only |
+| **ViHOS** | Not used: its comments come from ViHSD | https://github.com/phusroyal/ViHOS. MIT |
+| **UIT-ViCTSD** | Checking the rules for false positives | https://github.com/tarudesu/ViCTSD. Research use only |
 
-| Dataset        | Description                               | Source                                              |
-| -------------- | -------------------------------------     | --------------------------------------------------- |
-| **ViHSD**      | Vietnamese Hate Speech Detection          | https://github.com/ongocthanhvan/ViHSD              |
-| **ViHOS**      | Vietnamese Hate & Offensive Spans         | https://github.com/tarudesu/ViHOS                   |
-| **UIT-ViCTSD** | Vietnamese Constructive/Toxic Speech      | Contact `nlp@uit.edu.vn`                            |
-| **UIT-VSMEC**  | Vietnamese Constructive/Multi-emotion     | Contact `nlp@uit.edu.vn`                            |
-| **UIT-VSFC**   | Vietnamese Constructive/Customer Feedback | Contact `nlp@uit.edu.vn`                            |
+### Training the Model
 
+**On a free GPU (recommended):** open `services/moderation-worker/training/train_colab.ipynb` in Colab or Kaggle and run the cells.
 
-### Training a Custom Model
-
-After downloading datasets, you can train your own model:
+**On your own machine:**
 
 ```bash
 cd services/moderation-worker
+hf auth login
+python data/download_datasets.py --dataset vihsd
 
-# Quick training with recommended settings
-bash quick_train.sh
+python training/train_full.py --data-dir ./datasets --output-dir ./checkpoints
+python training/evaluate.py --model-path ./checkpoints/best_model --split test
+```
 
-# Or custom training
-python training/train_full.py \
-    --data-dir ./datasets \
-    --output-dir ./checkpoints \
-    --batch-size 16 \
-    --epochs 10 \
-    --learning-rate 2e-5 \
-    --use-focal-loss
+`evaluate.py` compares the rules, the model and two ways to combine them, and writes the report to `training/reports/`.
+
+**Use the checkpoint in the worker:** copy `checkpoints/best_model` to `services/moderation-worker/models/vietcms-phobert-vihsd` and set `MODEL_PATH=/app/models/vietcms-phobert-vihsd`. The checkpoint carries its own labels, thresholds and preprocessing, so `CONFIDENCE_THRESHOLD` applies only to checkpoints without thresholds.
+
+**Tests:**
+
+```bash
+cd services/moderation-worker
+python -m pytest tests
 ```
 
 ---
@@ -335,6 +380,8 @@ docker-compose up -d --scale moderation-worker=4
 ### Webhook Dispatcher (`services/webhook-dispatcher`)
 - **Purpose:** Delivers moderation results to client webhook URLs
 - **Features:** HMAC signature verification, retry logic (configurable max retries)
+- **Security:** Sends only to public addresses, checked when it connects. Redirects are not followed, and only the start of the response is read.
+- **Tests:** `cd services/webhook-dispatcher`, then `python -m pytest tests`
 
 ### Admin UI (`services/admin-ui`)
 - **Framework:** Vite + React + Tailwind CSS
@@ -479,10 +526,10 @@ VietCMS/
 ## References
 1. Nguyen Dat Quoc, Nguyen Anh Tu, "PhoBERT: Pre-trained language models
 for Vietnamese", Findings of EMNLP 2020.
-2. Nguyen Huy Thang et al., "ViHSD: A Vietnamese Hate Speech Detection
-Dataset", NAACL 2022.
-3. Nguyen Luong Viet et al., "UIT-ViCTSD: A Vietnamese Constructive and Toxic
-Speech Detection Dataset", PACLIC 2021.
+2. Luu, S.T., Nguyen, K.V., Nguyen, N.L.-T. "A Large-Scale Dataset for Hate Speech
+Detection on Vietnamese Social Media Texts", IEA/AIE 2021.
+3. Nguyen, L.T., Nguyen, K.V., Nguyen, N.L.-T. "Constructive and Toxic Speech Detection
+for Open-Domain Social Media Comments in Vietnamese", IEA/AIE 2021.
 4. Devlin, J., et al. "BERT: Pre-training of Deep Bidirectional Transformers for
 Language Understanding." NAACL 2019.
 5. Vaswani, A., et al. "Attention Is All You Need." NeurIPS 2017.

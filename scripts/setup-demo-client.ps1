@@ -56,6 +56,8 @@ try {
     Write-Host "📍 Demo: http://localhost:5000" -ForegroundColor Cyan
     Write-Host "📍 Dashboard: http://localhost/client-login`n" -ForegroundColor Cyan
     Write-Host "🔑 Login: $DEMO_EMAIL / $DEMO_PASSWORD`n" -ForegroundColor Yellow
+    Write-Host "⚠️  Webhooks to the demo website need WEBHOOK_ALLOWED_PRIVATE_ORIGINS=http://demo-website:5000 in .env" -ForegroundColor Yellow
+    Write-Host "   Then run: docker-compose up -d webhook-dispatcher`n" -ForegroundColor Yellow
     
 } catch {
     Write-Host "❌ Error: $($_.Exception.Message)" -ForegroundColor Red

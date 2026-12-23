@@ -51,6 +51,11 @@ OCRSPACE_API_KEY=helloworld
 # Can handle 1000+ webhooks in ~7-10 seconds
 WEBHOOK_TIMEOUT=5
 WEBHOOK_MAX_RETRIES=3
+# Webhooks go to public addresses only, so a client cannot reach the internal network.
+# To allow internal receivers, list their origins (scheme://host:port), separated by commas.
+# The local demo needs: WEBHOOK_ALLOWED_PRIVATE_ORIGINS=http://demo-website:5000
+# Every client can send webhooks to these origins, so leave it empty in production
+WEBHOOK_ALLOWED_PRIVATE_ORIGINS=
 
 # Admin UI
 VITE_API_BASE_URL=http://localhost/api/v1

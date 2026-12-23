@@ -135,9 +135,8 @@ LEETSPEAK_MAP = {
     '!': 'i',
     '|': 'i',
     '+': 't',
-    '(': 'c',
+    # No round brackets here: smileys such as ":))" would become letters
     '[': 'c',
-    ')': 'd',  # Sometimes
     '{': 'c',
     '}': 'd',
     '<': 'c',

@@ -18,7 +18,7 @@ except ImportError:
     from nlp.inference import ModerationInference
     USE_MULTITASK = False
 
-from image.inference_image import ImageModerationInference
+from image.inference_image import IMAGE_ERROR_REASONING, ImageModerationInference
 # Audio moderation disabled
 
 # Setup logging
@@ -156,21 +156,6 @@ async def process_batch(messages):
             for i, res in zip(text_indices, text_results):
                 results[i] = res
 
-        import base64
-        import io
-        import tempfile
-        
-        def decode_base64_file(data_string):
-            """Decode base64 string to bytes"""
-            if ',' in data_string:
-                header, encoded = data_string.split(",", 1)
-            else:
-                encoded = data_string
-            return base64.b64decode(encoded)
-
-        def is_base64(s):
-            return isinstance(s, str) and (s.startswith('data:') or len(s) > 200 and ' ' not in s)
-
         # --- PROCESS IMAGES ---
         if image_indices:
             logger.info(f"[DEBUG] Processing {len(image_indices)} image(s)")
@@ -178,30 +163,16 @@ async def process_batch(messages):
                 for idx in image_indices:
                     content = job_data_list[idx].get('content') or job_data_list[idx].get('text')
                     job_id = job_data_list[idx].get('job_id', 'unknown')
-                    logger.info(f"[DEBUG] Image {job_id}: is_base64={is_base64(content)}, content_len={len(content) if content else 0}")
+                    logger.info(f"[DEBUG] Image {job_id}: content_len={len(content) if content else 0}")
                     
                     try:
-                        # Handle Base64
-                        if is_base64(content):
-                            # ImageInference can load from bytes/stream usually, but let's check implementation
-                            # inference_image.py uses PIL.Image.open(path) or requests.get(url)
-                            # We can pass BytesIO for PIL
-                            image_bytes = decode_base64_file(content)
-                            logger.info(f"[DEBUG] Image {job_id}: decoded {len(image_bytes)} bytes")
-                            res = await loop.run_in_executor(
-                                None,
-                                lambda: image_inference_model.predict(io.BytesIO(image_bytes))
-                            )
-                        else:
-                            res = await loop.run_in_executor(
-                                None,
-                                lambda: image_inference_model.predict(content)
-                            )
+                        # Takes a URL or base64 data, and never opens a local path
+                        res = await loop.run_in_executor(None, image_inference_model.predict, content)
                         logger.info(f"[DEBUG] Image {job_id} result: {res}")
                         results[idx] = res
                     except Exception as e:
                         logger.error(f"Image processing error for {job_id}: {e}")
-                        results[idx] = {'action': 'review', 'reasoning': f'Error: {str(e)}'}
+                        results[idx] = {'action': 'review', 'reasoning': IMAGE_ERROR_REASONING}
             else:
                 for idx in image_indices:
                     results[idx] = {

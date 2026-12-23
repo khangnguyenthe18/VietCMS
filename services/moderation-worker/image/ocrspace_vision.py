@@ -20,6 +20,17 @@ OCRSPACE_API_URL = "https://api.ocr.space/parse/image"
 # The free tier allows 500 requests/day
 DEFAULT_API_KEY = "helloworld"  # Default free key for testing
 
+# OCR.space adds this to the text it reads when the demo key is used. It is not part of the image,
+# and its link would hold every clean image for review.
+DEMO_KEY_NOTICE = (
+    "[Note: the 'helloworld' demo key is for testing only, not for production. "
+    "Get your own free OCR API key at https://ocr.space/ocrapi/freekey]"
+)
+
+
+class OCRSpaceError(RuntimeError):
+    """OCR.space could not read the image. This is not the same as an image without text."""
+
 
 class OCRSpaceVision:
     """
@@ -66,6 +77,13 @@ class OCRSpaceVision:
         else:
             raise ValueError(f"Unsupported image type: {type(image)}")
     
+    def _without_demo_notice(self, text: str) -> str:
+        """Remove the exact notice only, so that an image cannot use it to hide text"""
+        if self.api_key != DEFAULT_API_KEY or DEMO_KEY_NOTICE not in text:
+            return text
+        logger.warning("[OCRSpace] The demo key is for testing only. Set OCRSPACE_API_KEY to your own key.")
+        return text.replace(DEMO_KEY_NOTICE, "")
+
     def extract_text(self, image, max_retries: int = 2) -> str:
         """
         Extract text from image using OCR.space API
@@ -75,7 +93,10 @@ class OCRSpaceVision:
             max_retries: Number of retries on failure
             
         Returns:
-            str: Extracted text or empty string if failed
+            str: Extracted text, or empty string if the image has no text
+
+        Raises:
+            OCRSpaceError: The request failed, so the caller should use another OCR
         """
         try:
             # Convert image to base64
@@ -108,8 +129,7 @@ class OCRSpaceVision:
                 # Check for errors in response
                 if result.get("IsErroredOnProcessing", False):
                     error_msg = result.get("ErrorMessage", ["Unknown error"])
-                    logger.error(f"[OCRSpace] Processing error: {error_msg}")
-                    return ""
+                    raise OCRSpaceError(f"Processing error: {error_msg}")
                 
                 # Extract text from parsed results
                 parsed_results = result.get("ParsedResults", [])
@@ -120,7 +140,7 @@ class OCRSpaceVision:
                 # Combine text from all parsed results
                 extracted_texts = []
                 for parsed in parsed_results:
-                    text = parsed.get("ParsedText", "").strip()
+                    text = self._without_demo_notice(parsed.get("ParsedText", "")).strip()
                     if text:
                         extracted_texts.append(text)
                 
@@ -133,19 +153,21 @@ class OCRSpaceVision:
                 return full_text
                 
             else:
-                logger.error(f"[OCRSpace] API error {response.status_code}: {response.text}")
-                return ""
+                raise OCRSpaceError(f"API error {response.status_code}: {response.text[:200]}")
                 
         except requests.exceptions.Timeout:
             logger.error("[OCRSpace] Request timed out")
             if max_retries > 0:
                 logger.info(f"[OCRSpace] Retrying... ({max_retries} retries left)")
                 return self.extract_text(image, max_retries - 1)
-            return ""
+            raise OCRSpaceError("Request timed out")
+            
+        except OCRSpaceError:
+            raise
             
         except Exception as e:
             logger.error(f"[OCRSpace] Error: {e}", exc_info=True)
-            return ""
+            raise OCRSpaceError(str(e)) from e
 
 
 # Global instance for lazy loading

@@ -24,6 +24,8 @@ import subprocess
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+VIHSD_REPO = 'uitnlp/vihsd'
+
 
 class DatasetDownloader:
     """Helper for downloading Vietnamese moderation datasets"""
@@ -34,51 +36,36 @@ class DatasetDownloader:
     
     def download_vihsd(self):
         """
-        Download ViHSD dataset
-        
-        Source: https://github.com/ongocthanhvan/ViHSD
-        Paper: https://arxiv.org/abs/2210.15634
-        License: MIT
+        Download the official ViHSD splits from Hugging Face
+
+        Source: https://huggingface.co/datasets/uitnlp/vihsd
+        Paper: https://arxiv.org/abs/2103.11528
+        Terms: research use only. The user must log in to Hugging Face and
+        accept the terms on the dataset page first.
         """
-        logger.info("="*80)
-        logger.info("DOWNLOADING ViHSD - Vietnamese Hate Speech Detection")
-        logger.info("="*80)
-        
+        from huggingface_hub import hf_hub_download
+
         dataset_dir = self.data_dir / "ViHSD"
-        
-        if dataset_dir.exists():
-            logger.info(f"ViHSD already exists at {dataset_dir}")
-            return
-        
-        logger.info("\nVi HSD Dataset Information:")
-        logger.info("  - ~33,000 comments")
-        logger.info("  - Labels: CLEAN, OFFENSIVE, HATE")
-        logger.info("  - Source: Facebook comments")
-        logger.info("  - License: MIT")
-        
-        logger.info("\nTo download ViHSD:")
-        logger.info("1. Visit: https://github.com/ongocthanhvan/ViHSD")
-        logger.info("2. Clone or download the repository")
-        logger.info("3. Copy the data files to: " + str(dataset_dir))
-        
+        logger.info(f"Downloading ViHSD to {dataset_dir}")
         try:
-            logger.info("\nAttempting to clone from GitHub...")
-            subprocess.run(
-                ["git", "clone", "https://github.com/ongocthanhvan/ViHSD.git", str(dataset_dir)],
-                check=True
-            )
-            logger.info("✅ ViHSD downloaded successfully!")
+            for split in ('train', 'dev', 'test'):
+                hf_hub_download(
+                    VIHSD_REPO, f"{split}.csv", repo_type='dataset',
+                    local_dir=str(dataset_dir), etag_timeout=30
+                )
+            logger.info("ViHSD downloaded")
         except Exception as e:
-            logger.warning(f"Auto-download failed: {e}")
-            logger.info("Please download manually from the GitHub link above")
+            logger.error(f"ViHSD download failed: {e}")
+            logger.error(f"Log in with 'hf auth login' and accept the terms at https://huggingface.co/datasets/{VIHSD_REPO}")
+            raise
     
     def download_vihos(self):
         """
         Download ViHOS dataset
         
-        Source: https://github.com/tarudesu/ViHOS
-        Paper: https://aclanthology.org/2023.findings-emnlp.210/
-        License: CC BY-NC-SA 4.0
+        Source: https://github.com/phusroyal/ViHOS
+        Paper: https://aclanthology.org/2023.eacl-main.47/
+        License: MIT
         """
         logger.info("="*80)
         logger.info("DOWNLOADING ViHOS - Vietnamese Hate and Offensive Spans")
@@ -94,17 +81,17 @@ class DatasetDownloader:
         logger.info("  - ~11,000 comments")
         logger.info("  - Token-level span annotations")
         logger.info("  - For highlighting specific hate/offensive words")
-        logger.info("  - License: CC BY-NC-SA 4.0")
+        logger.info("  - License: MIT")
         
         logger.info("\nTo download ViHOS:")
-        logger.info("1. Visit: https://github.com/tarudesu/ViHOS")
+        logger.info("1. Visit: https://github.com/phusroyal/ViHOS")
         logger.info("2. Clone or download the repository")
         logger.info("3. Copy the data files to: " + str(dataset_dir))
         
         try:
             logger.info("\nAttempting to clone from GitHub...")
             subprocess.run(
-                ["git", "clone", "https://github.com/tarudesu/ViHOS.git", str(dataset_dir)],
+                ["git", "clone", "https://github.com/phusroyal/ViHOS.git", str(dataset_dir)],
                 check=True
             )
             logger.info("✅ ViHOS downloaded successfully!")
@@ -116,7 +103,7 @@ class DatasetDownloader:
         """
         Download UIT-ViCTSD dataset
         
-        Source: https://github.com/sonlam1102/viet-text-normalize
+        Source: https://github.com/tarudesu/ViCTSD
         Paper: https://arxiv.org/abs/2103.10069
         License: Research use
         """
@@ -137,7 +124,7 @@ class DatasetDownloader:
         logger.info("  - License: Research use only")
         
         logger.info("\nTo download UIT-ViCTSD:")
-        logger.info("1. Visit: https://github.com/sonlam1102/viet-text-normalize")
+        logger.info("1. Visit: https://github.com/tarudesu/ViCTSD")
         logger.info("2. Or contact: UIT NLP Lab (nlp@uit.edu.vn)")
         logger.info("3. Download the dataset")
         logger.info("4. Copy the data files to: " + str(dataset_dir))
@@ -277,11 +264,12 @@ def print_citation_info():
     
     citations = {
         "ViHSD": """
-@article{van2022vihsd,
-  title={ViHSD: Vietnamese Hate Speech Detection Dataset},
-  author={Van, Ong Ngoc Thanh and others},
-  journal={arXiv preprint arXiv:2210.15634},
-  year={2022}
+@inproceedings{luu2021vihsd,
+  title={A Large-Scale Dataset for Hate Speech Detection on Vietnamese Social Media Texts},
+  author={Luu, Son T. and Nguyen, Kiet Van and Nguyen, Ngan Luu-Thuy},
+  booktitle={Advances and Trends in Artificial Intelligence. Artificial Intelligence Practices},
+  pages={415--426},
+  year={2021}
 }
         """,
         "ViHOS": """

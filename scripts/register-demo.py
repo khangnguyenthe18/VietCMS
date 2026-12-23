@@ -34,6 +34,8 @@ try:
         f.write(f"DEMO_HMAC_SECRET={result['hmac_secret']}\n")
     
     print("Done! Restart demo-website: docker-compose restart demo-website")
+    print("Webhooks to the demo website need WEBHOOK_ALLOWED_PRIVATE_ORIGINS=http://demo-website:5000 in .env")
+    print("Then run: docker-compose up -d webhook-dispatcher")
     
 except Exception as e:
     print(f"Error: {e}")
